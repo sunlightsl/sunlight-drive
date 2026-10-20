@@ -37,6 +37,7 @@ const { seal, unseal } = ossconfig;
 const scope = require('./lib/scope');
 const qrcode = require('./lib/qrcode');
 const preview = require('./lib/preview');
+const { verifyExternalToken } = require('./lib/external-auth');
 const { trackRequest } = require('./lib/reqguard');
 
 const app = express();
@@ -152,21 +153,49 @@ function setSessionCookie(req, res, token, maxAge) {
   res.append('Set-Cookie', bits.join('; '));
 }
 
-function authOf(req) {
+/**
+ * 取出会话并解析成「这个人」（三路认证，按顺序）：
+ *   1) Authorization: Bearer 本地会话（单页应用）
+ *   2) HttpOnly cookie 会话（分享页）
+ *   3) 品牌账号中台 walksunlight-id 的 JWT（桌面端，EXTERNAL_AUTH_ENABLED=1 时）
+ *
+ * 会话里存的是 userId，用户对象每次现取 —— 账号被删、改完密码踢了会话，
+ * 手里的 token 必须立刻作废。
+ *
+ * 前两路 miss 之后才轮到 JWT；命中即视作已认证，但不建本地内存会话
+ * （无状态，每请求独立校验）；shadow 用户的开户/复用走
+ * users.upsertExternal（store.mutate 串行队列，与 create() 同一约定）。
+ */
+async function authOf(req) {
   /* 先看显式头（单页应用走这条），没有再退回 cookie（分享页走这条） */
   const t = auth.bearer(req) || cookieToken(req);
   const r = auth.checkSession(t);
-  if (!r.ok) return null;
-  const u = users.byId(store.get(), r.userId);
-  if (!u) return null;
-  return { token: t, expire: r.expire, userId: u.id, user: u };
+  if (r.ok) {
+    const u = users.byId(store.get(), r.userId);
+    if (!u) return null;
+    return { token: t, expire: r.expire, userId: u.id, user: u };
+  }
+  /* 第三路：Bearer 不是本地会话时，才按外部 JWT 认。没有 Bearer
+     （纯 cookie 请求）不认 —— 分享页的流量不该走到中台校验。
+     任一步不过（签名/过期/iss/claims）都按不认识处理，走原有 401 */
+  const bt = auth.bearer(req);
+  if (bt && CFG.externalAuthEnabled && CFG.externalJwtSecret) {
+    const claims = verifyExternalToken(CFG, bt);
+    if (claims) {
+      const u = await users.upsertExternal(claims);
+      if (!u || users.isDisabled(u)) return null;
+      return { token: bt, expire: null, userId: u.id, user: u, via: 'external' };
+    }
+  }
+  return null;
 }
 
 const requireAuth = (req, res, next) => {
-  const a = authOf(req);
-  if (!a) return fail(res, 401, '登录状态已失效，请重新登录');
-  req.auth = a;
-  next();
+  authOf(req).then(a => {
+    if (!a) return fail(res, 401, '登录状态已失效，请重新登录');
+    req.auth = a;
+    next();
+  }).catch(next);
 };
 
 /** 当前用户视角的文件树。所有文件路由都从这里拿 */
@@ -439,8 +468,8 @@ app.post('/api/logout', (req, res) => {
 });
 
 /** 前端启动时问一句：我这张票还有效吗，我是谁 */
-app.get('/api/session', (req, res) => {
-  const a = authOf(req);
+app.get('/api/session', wrap(async (req, res) => {
+  const a = await authOf(req);
   if (!a) return fail(res, 401, '未登录');
   res.set('Cache-Control', 'no-store');
   /* 把票回传一份。
@@ -449,7 +478,7 @@ app.get('/api/session', (req, res) => {
      拿到这张票之后，后续请求就还能走 Authorization 头那条路，不用为此
      把整站的请求方式都改一遍。票本来就是发给他本人的，不构成新的暴露面。 */
   ok(res, { expire: a.expire, token: a.token, brand: CFG.brand, user: users.pub(a.user) });
-});
+}));
 
 /* ================================================================
    账号中心
