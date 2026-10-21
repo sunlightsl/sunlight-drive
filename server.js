@@ -492,6 +492,8 @@ app.get('/api/account', requireAuth, (req, res) => {
   ok(res, {
     account: {
       ...users.pub(req.auth.user),
+      /* local = 云盘站内会话；external = 品牌 JWT 桥接会话（桌面端恒为 external） */
+      via: req.auth.via || 'local',
       totpPending: pendingTotp(req.auth.user),
       /* 个人视角的上传可用性：绑了自己的桶，平台没配也能传 */
       uploadReady: !!ossconfig.activeFor(req.auth.userId)
@@ -549,6 +551,42 @@ app.post('/api/account/password', requireAuth, wrap(async (req, res) => {
   const dropped = auth.dropSessionsOf(me.id, req.auth.token);
   console.log(`[account] ${me.username} 改了密码，踢掉 ${dropped} 个其它会话 ip=${getIp(req)}`);
   ok(res, { dropped });
+}));
+
+/* ---- 存量账号绑定品牌身份 ----
+   桌面端用 walksunlight-id 的 JWT 进来时自动开的是影子账号 —— 老用户在
+   云盘独立注册期的文件都在存量账号名下。这里让用户用存量账号的用户名+
+   密码证明归属，把品牌身份（externalId）挂到存量账号上；之后同一 JWT
+   落到存量账号，文件、分享、配额原样保留。
+   只接受外部 JWT 会话：本地会话本来就在存量账号里，没有"绑定"可言。 */
+app.post('/api/account/bind-external', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') {
+    return fail(res, 400, '请先用品牌账号登录，再执行绑定');
+  }
+  const sub = req.auth.user.externalId;
+  if (!sub) return fail(res, 400, '当前会话缺少品牌身份');
+
+  /* 和登录同一套限流：这个接口验证了别人的密码，就是半个登录口，
+     不限流等于送一个在线猜密码的旁路 */
+  const ip = getIp(req);
+  const key = auth.bucketKey('bind', ip);
+  const blocked = auth.rateBlocked(key, CFG.maxAttempts, CFG.attemptWindow);
+  if (blocked) return fail(res, 429, `尝试次数过多，请 ${blocked} 分钟后再试`);
+
+  const { username, password } = req.body || {};
+  const target = users.byUsername(store.get(), username);
+  if (!target || !users.checkPasswordOf(target, password)) {
+    auth.rateFail(key, CFG.attemptWindow);
+    console.warn(`[bind] 凭据校验失败 ip=${ip} 用户名=${username || ''}`);
+    return fail(res, 401, '用户名或密码不正确');
+  }
+  if (users.isDisabled(target)) return fail(res, 403, '该账号已被停用');
+
+  const user = await store.mutate(s => users.bindExternalIn(s, { targetId: target.id, sub }));
+  auth.rateClear(key);
+  console.log(`[bind] ${target.username} 绑定品牌账号 sub=${sub} ip=${ip}`);
+  res.set('Cache-Control', 'no-store');
+  ok(res, { user });
 }));
 
 /* ---- 两步验证 ---- */
@@ -2321,6 +2359,8 @@ app.post('/api/share/:token/save', requireAuth, wrap(async (req, res) => {
 
 const PUBLIC_FILES = new Set([
   '/', '/index.html', '/share.html',
+  /* 样式唯一源（桌面端经 scripts/sync-drive-css.mjs 同步复刻） */
+  '/assets/drive-ui.css',
   /* 浏览器一定会来要 favicon，不给就一直在 nginx 日志里刷 404。
      用一个内联 SVG 顶上：同一个"多云"标志，不额外引入文件。 */
   '/favicon.svg'
