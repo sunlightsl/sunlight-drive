@@ -1,0 +1,46 @@
+# ===========================================================================
+# Caddy 片段：cloud.walksunlight.com → 127.0.0.1:3100
+#
+# ⚠️ 现网这个域名跑在 **nginx** 上（见 DEPLOY-CLOUD.md 与
+#    deploy/nginx-cloud.walksunlight.com.conf），caddy 和 nginx 不能同时占 80/443。
+#    今晚请用 nginx 那份；本文件是等价迁移用的参考实现。
+# ===========================================================================
+
+cloud.walksunlight.com {
+	encode zstd gzip
+
+	# 与 .env.production 的 MAX_UPLOAD_MB=2048 对齐。
+	# 不写这行，Caddy 默认不限，但会让「超限」的报错发生在应用层而不是门口。
+	request_body {
+		max_size 2048MB
+	}
+
+	reverse_proxy 127.0.0.1:3100 {
+		# 大文件上传：默认的缓冲会先把请求体读进磁盘/内存再转发，
+		# 2G 级的文件会直接撑爆 2C2G。Caddy 的 reverse_proxy 默认流式转发，
+		# 这里只显式关掉响应缓冲，保证下载也是边读边发。
+		flush_interval -1
+		header_up X-Real-IP {remote_host}
+		# Caddy 自动追加 X-Forwarded-For；应用侧 TRUST_PROXY=1 才会采信
+		transport http {
+			read_timeout 1800s
+			write_timeout 1800s
+			dial_timeout 10s
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/cloud.walksunlight.com.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		format console
+	}
+}

@@ -1,0 +1,49 @@
+# ===========================================================================
+# systemd 单元：asset-downloader / sunlight-drive（cloud.walksunlight.com）
+#
+# 与 DEPLOY-CLOUD.md 记录的现网一致：目录 /opt/asset-downloader、端口 3100、
+# Node /opt/node22/bin/node。仓库 README 里写的是 systemctl enable sunlight-drive
+# 和 `node server.js`——**实际单元名是 asset-downloader.service**（2026-10-10 部署时定的），
+# 换成新的名字会让 `systemctl restart` 找不到服务。以本文件为准。
+#
+# 安装：
+#   sudo cp deploy/asset-downloader.service /etc/systemd/system/
+#   sudo chmod 600 /opt/asset-downloader/.env.production
+#   sudo systemctl daemon-reload && sudo systemctl restart asset-downloader
+#
+# 为什么是 server.js 不是 dev.js：
+#   dev.js 是本地启动器（读 .env、查依赖、生成站长口令、打印该走哪条路），
+#   它最终也是 require server.js 再 start()。生产要的是确定性，不要启动器。
+#   package.json 的 start 脚本同样是 `node server.js`。
+# ===========================================================================
+[Unit]
+Description=Sunlight Drive (cloud.walksunlight.com, 127.0.0.1:3100)
+Documentation=file:///opt/asset-downloader/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# 现网其他服务（博客 / dg-room）都用 root，这里保持一致。
+# 想降权：User=sunlight + chown -R 整个 /opt/asset-downloader（含 data/）。
+User=root
+WorkingDirectory=/opt/asset-downloader
+EnvironmentFile=/opt/asset-downloader/.env.production
+# 时区同时写在 EnvironmentFile（TZ=Asia/Shanghai）里；这里再设一次，
+# 因为 .env 解析在 config.js 加载时才发生，而日志时间戳要更早正确。
+Environment=TZ=Asia/Shanghai
+Environment=NODE_ENV=production
+
+ExecStart=/opt/node22/bin/node /opt/asset-downloader/server.js
+
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+# server.js 停服时会清掉配额预留；给 20 秒，避免强杀留下悬挂占位
+TimeoutStopSec=20
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

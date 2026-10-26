@@ -4,6 +4,8 @@ node_modules/
 # ---- 配置与密钥 ----
 # .env 保存访问口令、2FA 密钥、对象存储 AccessKey。
 .env
+# 生产配置由 walksunlight-id/scripts/gen-secrets.sh 生成，含共享 JWT 密钥
+.env.production
 .env.local
 *.pem
 *.key
