@@ -153,6 +153,38 @@ function setSessionCookie(req, res, token, maxAge) {
   res.append('Set-Cookie', bits.join('; '));
 }
 
+const externalAvatarSync = new Map();
+
+async function syncExternalAvatar(claims, user) {
+  const now = Date.now();
+  const last = externalAvatarSync.get(user.id) || 0;
+  if (now - last < 60 * 1000) return user;
+  externalAvatarSync.set(user.id, now);
+  try {
+    const response = await fetch(`${CFG.externalIdUrl}/avatars/${encodeURIComponent(claims.sub)}`, {
+      signal: AbortSignal.timeout(3000)
+    });
+    if (!response.ok) return user;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const mime = response.headers.get('content-type') || 'image/png';
+    const avatar = `data:${mime};base64,${bytes.toString('base64')}`;
+    if (avatar === user.avatar) return user;
+    return store.mutate(s => users.setProfile(s, s.users[user.id], { avatar }));
+  } catch (_) {
+    return user;
+  }
+}
+
+async function syncAvatarToBrand(req, path, body) {
+  const response = await fetch(`${CFG.externalIdUrl}${path}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${req.auth.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000)
+  });
+  if (!response.ok) throw new Error(`品牌头像同步失败（HTTP ${response.status}）`);
+}
+
 /**
  * 取出会话并解析成「这个人」（三路认证，按顺序）：
  *   1) Authorization: Bearer 本地会话（单页应用）
@@ -183,8 +215,9 @@ async function authOf(req) {
     const claims = verifyExternalToken(CFG, bt);
     if (claims) {
       const u = await users.upsertExternal(claims);
-      if (!u || users.isDisabled(u)) return null;
-      return { token: bt, expire: null, userId: u.id, user: u, via: 'external' };
+      const synced = await syncExternalAvatar(claims, u);
+      if (!synced || users.isDisabled(synced)) return null;
+      return { token: bt, expire: null, userId: synced.id, user: synced, via: 'external' };
     }
   }
   return null;
@@ -374,6 +407,33 @@ app.get('/api/site', (req, res) => {
   });
 });
 
+async function forwardBrandAuth(res, path, body) {
+  try {
+    const response = await fetch(`${CFG.externalIdUrl}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000)
+    });
+    const data = await response.json().catch(() => ({}));
+    res.status(response.status).json(data);
+  } catch (_) {
+    fail(res, 502, '品牌账号服务暂时不可用');
+  }
+}
+
+app.post('/api/brand/email/start', wrap(async (req, res) => {
+  await forwardBrandAuth(res, '/auth/email/start', req.body || {});
+}));
+
+app.post('/api/brand/email/confirm', wrap(async (req, res) => {
+  await forwardBrandAuth(res, '/auth/email/confirm', req.body || {});
+}));
+
+app.post('/api/brand/totp/login', wrap(async (req, res) => {
+  await forwardBrandAuth(res, '/auth/totp/login', req.body || {});
+}));
+
 /* ================================================================
    注册
    ================================================================ */
@@ -519,6 +579,12 @@ app.post('/api/account/profile', requireAuth, wrap(async (req, res) => {
    真正的把关在 users.checkAvatar：解 base64、对文件头魔数、核大小，
    前端缩过图这件事只是省流量，不作为依据。 */
 app.post(AVATAR_PATH, requireAuth, express.json({ limit: '1mb' }), wrap(async (req, res) => {
+  if (req.auth.via === 'external') {
+    const avatar = String((req.body && req.body.avatar) || '');
+    const data = avatar.includes(',') ? avatar.slice(avatar.indexOf(',') + 1) : '';
+    const mime = avatar.startsWith('data:') ? avatar.slice(5, avatar.indexOf(';')) : 'image/png';
+    await syncAvatarToBrand(req, '/account/avatar', { data, mime });
+  }
   const u = await store.mutate(s => users.setProfile(s, s.users[req.auth.userId], {
     avatar: (req.body && req.body.avatar) || ''
   }));
@@ -526,6 +592,7 @@ app.post(AVATAR_PATH, requireAuth, express.json({ limit: '1mb' }), wrap(async (r
 }));
 
 app.post('/api/account/avatar/clear', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via === 'external') await syncAvatarToBrand(req, '/account/avatar/delete', {});
   const u = await store.mutate(s => users.setProfile(s, s.users[req.auth.userId], { avatar: '' }));
   ok(res, { account: { ...users.pub(u), totpPending: pendingTotp(u) } });
 }));
@@ -803,7 +870,7 @@ app.get('/api/account/storage', requireAuth, (req, res) => {
 
 app.put('/api/account/storage', requireAuth, wrap(async (req, res) => {
   const me = req.auth.user;
-  if (!stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
+  if (req.auth.via !== 'external' && !stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
 
   const prev = ossconfig.getEntry(me.id);
   const cfg = ossconfig.validate(req.body || {}, prev);
@@ -820,7 +887,7 @@ app.put('/api/account/storage', requireAuth, wrap(async (req, res) => {
 
 app.delete('/api/account/storage', requireAuth, wrap(async (req, res) => {
   const me = req.auth.user;
-  if (!stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
+  if (req.auth.via !== 'external' && !stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
   const removed = ossconfig.deleteEntry(me.id);
   console.log(`[storage] ${me.username} 解除自己的存储绑定（${removed ? '原本存在' : '本来就没有'}） ip=${getIp(req)}`);
   ok(res, {});

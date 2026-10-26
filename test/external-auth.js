@@ -107,6 +107,35 @@ function readUsers() {
   console.log(`临时数据目录 ${TMP_DIR}`);
   console.log(`测试实例端口 ${PORT}`);
 
+  const BRAND_AVATAR = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const brandCalls = [];
+  const brand = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/avatars/idp_alice_0001') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end(Buffer.from(BRAND_AVATAR.split(',')[1], 'base64'));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/account/avatar') {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        brandCalls.push({ method: req.method, body });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/account/avatar/delete') {
+      brandCalls.push({ method: req.method, body: '' });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise(resolve => brand.listen(0, resolve));
+  CFG.externalIdUrl = `http://127.0.0.1:${brand.address().port}`;
+
   const ALICE = { sub: 'idp_alice_0001', email: 'alice@example.com' };
   const aliceJwt = signJwt(JWT_SECRET, claimsFor(ALICE.sub, ALICE.email));
 
@@ -130,6 +159,16 @@ function readUsers() {
     const me = await GET('/api/account', { token: aliceJwt });
     ck('影子用户能查自己账号 200', me.status, 200);
     ck('账号对外带 externalId（绑定状态可展示）', me.json.account.externalId, ALICE.sub);
+    ck('品牌头像同步到云盘账号', me.json.account.avatar, BRAND_AVATAR);
+
+    const storage = await fetch(`http://127.0.0.1:${PORT}/api/account/storage`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${aliceJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ region: 'oss-cn-hangzhou', bucket: 'fake-bucket', keyId: 'fakekeyid', keySecret: 'fakesecret1234567890', prefix: 'drive' })
+    });
+    const storageJson = await storage.json();
+    ck('品牌 JWT 可进入存储校验而非被 stepup 拦住', storage.status, 400);
+    ck('存储校验走到 OSS 连接测试', (storageJson.error || '').includes('连接测试失败'), true);
   }
 
   /* ================================================================
@@ -141,6 +180,23 @@ function readUsers() {
     await GET('/api/account', { token: aliceJwt });
     const hits = readUsers().filter(u => u.externalId === ALICE.sub);
     ck('externalId 命中的用户只有一个', hits.length, 1);
+  }
+
+  section('品牌头像上传与清除同步');
+  {
+    const uploaded = await fetch(`http://127.0.0.1:${PORT}/api/account/avatar`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${aliceJwt}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ avatar: BRAND_AVATAR })
+    });
+    ck('网页更新头像成功', uploaded.status, 200);
+    ck('更新同步调用中台', brandCalls.filter(c => c.method === 'POST').length, 1);
+
+    const cleared = await fetch(`http://127.0.0.1:${PORT}/api/account/avatar/clear`, {
+      method: 'POST', headers: { authorization: `Bearer ${aliceJwt}` }
+    });
+    ck('网页清除头像成功', cleared.status, 200);
+    ck('清除同步调用中台', brandCalls.filter(c => c.method === 'POST').length, 2);
   }
 
   /* ================================================================
