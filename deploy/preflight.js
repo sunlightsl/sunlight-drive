@@ -139,8 +139,8 @@ if (idEnvPath) {
     } else {
       ok('JWT_SECRET 与 drive 的 EXTERNAL_JWT_SECRET 完全一致');
     }
-    if (I.MAIL_MODE && I.MAIL_MODE !== 'dev') {
-      warn(`id 的 MAIL_MODE=${I.MAIL_MODE}，但 src/mailer.rs 只实现了 dev；启动会 warn 并回退 dev`);
+    if (I.MAIL_MODE && !['dev', 'aliyun'].includes(I.MAIL_MODE)) {
+      fail(`id 的 MAIL_MODE=${I.MAIL_MODE} 不受支持（只能是 dev 或 aliyun）`);
     }
     if (I.PUBLIC_BASE_URL && !I.PUBLIC_BASE_URL.startsWith('https://')) {
       warn(`id 的 PUBLIC_BASE_URL=${I.PUBLIC_BASE_URL} —— 登录邮件里的链接会指向这里`);

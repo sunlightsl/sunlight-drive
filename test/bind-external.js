@@ -205,6 +205,22 @@ function readNodes() {
     });
     ck('抢绑他人账号 409', steal.status, 409);
     ck('老账号仍绑原身份', readUsers().find(u => u.username === LEGACY.username).externalId, 'idp_legacy_0001');
+
+    /* 已绑定但没有文件的老账号也不能被换绑；只有空壳影子可回收 */
+    await store.mutate(s => users.create(s, { username: 'emptyold', password: 'empty-pass-12345' }));
+    const emptyBind = await POST('/api/account/bind-external', {
+      token: malloryJwt,
+      json: { username: 'emptyold', password: 'empty-pass-12345' }
+    });
+    ck('空老账号可完成首次绑定', emptyBind.status, 200);
+    await store.mutate(s => users.create(s, { username: 'newtarget', password: 'new-pass-12345' }));
+    const replace = await POST('/api/account/bind-external', {
+      token: malloryJwt,
+      json: { username: 'newtarget', password: 'new-pass-12345' }
+    });
+    ck('空老账号已绑定后拒绝换绑 409', replace.status, 409);
+    const emptyAfter = readUsers().find(u => u.username === 'emptyold');
+    ck('空老账号及原绑定仍保留', emptyAfter && emptyAfter.externalId, 'idp_mallory_01');
   }
 
   /* ================================================================
