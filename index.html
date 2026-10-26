@@ -36,6 +36,7 @@
         <input type="password" class="gate-input" id="pwd" placeholder="密码" autocomplete="current-password">
         <button class="gate-btn" id="pwdBtn"><span class="lbl">登录</span></button>
         <div class="gate-foot" id="footLogin">还没有账号？<a id="goSignup">注册</a></div>
+        <div class="gate-foot"><a id="goEmail">使用邮箱验证码登录 / 注册</a></div>
       </div>
 
       <!-- 第二步：动态码 -->
@@ -59,6 +60,17 @@
         <input type="password" class="gate-input" id="suPwd2" placeholder="再输一遍密码" autocomplete="new-password">
         <button class="gate-btn" id="suBtn"><span class="lbl">创建账号</span></button>
         <div class="gate-foot" id="footSignup">已经有账号了？<a id="goLogin">登录</a></div>
+      </div>
+
+      <div id="step4" style="display:none">
+        <h2>邮箱验证码</h2>
+        <input type="email" class="gate-input" id="email" placeholder="邮箱地址" autocomplete="email" spellcheck="false">
+        <button class="gate-btn" id="emailSendBtn"><span class="lbl">发送验证码</span></button>
+        <div id="emailCodeWrap" style="display:none">
+          <input type="text" class="gate-input code" id="emailCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="8 位验证码" spellcheck="false">
+          <button class="gate-btn" id="emailLoginBtn"><span class="lbl">登录 / 注册</span></button>
+        </div>
+        <span class="gate-back" id="emailBack">返回账号密码登录</span>
       </div>
 
       <div class="gate-err" id="gateErr"></div>
@@ -3004,6 +3016,7 @@ function gotoStep(n) {
   $('step1').style.display = n === 1 ? 'block' : 'none';
   $('step2').style.display = n === 2 ? 'block' : 'none';
   $('step3').style.display = n === 3 ? 'block' : 'none';
+  $('step4').style.display = n === 4 ? 'block' : 'none';
   $('gateErr').classList.remove('on');
   if (n === 1) {
     /* 品牌名归 init() 按 S.meta.brand 填，这里不再插手 ——
@@ -3011,6 +3024,8 @@ function gotoStep(n) {
     setTimeout(() => ($('user').value ? $('pwd') : $('user')).focus(), 60);
   } else if (n === 3) {
     setTimeout(() => $('suUser').focus(), 60);
+  } else if (n === 4) {
+    setTimeout(() => $('email').focus(), 60);
   } else {
     $('code').value = '';
     setTimeout(() => $('code').focus(), 60);
@@ -3149,6 +3164,56 @@ async function submitCode() {
   }
 }
 
+async function submitEmailStart() {
+  const email = $('email').value.trim();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return gateErr('请输入正确的邮箱地址');
+  const btn = $('emailSendBtn');
+  btn.disabled = true;
+  gateErrEl.classList.remove('on');
+  try {
+    const { status, data } = await authPost('/api/brand/email/start', { email });
+    if (status === 200 && data.ok) {
+      $('emailCodeWrap').style.display = 'block';
+      btn.style.display = 'none';
+      $('emailCode').focus();
+      toast('验证码已发送，请查收邮箱');
+    } else {
+      gateErr(data.error || '验证码发送失败');
+    }
+  } catch (e) {
+    if (!e.handled) gateErr('无法连接品牌账号服务：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function submitEmailLogin() {
+  const email = $('email').value.trim();
+  const code = $('emailCode').value.trim();
+  if (code.length !== 8) return gateErr('请输入邮件中的 8 位验证码');
+  const btn = $('emailLoginBtn');
+  btn.disabled = true;
+  gateErrEl.classList.remove('on');
+  try {
+    const { status, data } = await authPost('/api/brand/email/confirm', { email, code });
+    if (status === 200 && data.access_token) {
+      S.token = data.access_token;
+      saveToken(data.access_token);
+      saveLastUser(email);
+      unlock();
+      await boot();
+      toast(data.is_new_user ? '品牌账号已创建并登录' : '登录成功');
+      returnToNext();
+      return;
+    }
+    gateErr(data.error || '验证码不正确或已过期');
+  } catch (e) {
+    if (!e.handled) gateErr('无法连接品牌账号服务：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function saveToken(t) {
   try { sessionStorage.setItem('sunlight.token', t); } catch (_) {}
 }
@@ -3193,6 +3258,22 @@ $('suPwd2').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preven
 
 $('goSignup').addEventListener('click', () => { challenge = ''; gotoStep(3); });
 $('goLogin').addEventListener('click', () => { challenge = ''; gotoStep(1); });
+$('goEmail').addEventListener('click', () => {
+  const previous = lastUser();
+  if (previous.includes('@')) $('email').value = previous;
+  gotoStep(4);
+});
+$('emailBack').addEventListener('click', () => gotoStep(1));
+$('emailSendBtn').addEventListener('click', submitEmailStart);
+$('emailLoginBtn').addEventListener('click', submitEmailLogin);
+$('email').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if ($('emailCodeWrap').style.display === 'block') $('emailCode').focus();
+    else submitEmailStart();
+  }
+});
+$('emailCode').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitEmailLogin(); } });
 
 $('codeBtn').addEventListener('click', submitCode);
 $('code').addEventListener('input', e => {
