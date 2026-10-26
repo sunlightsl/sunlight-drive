@@ -199,6 +199,17 @@ function readUsers() {
     ck('清除同步调用中台', brandCalls.filter(c => c.method === 'POST').length, 2);
   }
 
+  section('关闭注册只拦截新品牌账号');
+  {
+    CFG.registrationOpen = false;
+    const closedJwt = signJwt(JWT_SECRET, claimsFor('idp_closed_new', 'closed@example.com'));
+    const r = await GET('/api/tree', { token: closedJwt });
+    ck('关闭注册时新品牌账号 403', r.status, 403);
+    ck('未创建影子账号', readUsers().some(u => u.externalId === 'idp_closed_new'), false);
+    ck('已有品牌账号仍可登录', (await GET('/api/tree', { token: aliceJwt })).status, 200);
+    CFG.registrationOpen = true;
+  }
+
   /* ================================================================
      3. 各种"不该过"的 token：一律 401，且响应形状不变
      ================================================================ */
