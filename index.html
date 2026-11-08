@@ -70,7 +70,16 @@
           <input type="text" class="gate-input code" id="emailCode" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="8 位验证码" spellcheck="false">
           <button class="gate-btn" id="emailLoginBtn"><span class="lbl">登录</span></button>
         </div>
-        <span class="gate-back" id="emailBack">返回账号密码登录</span>
+        <div class="gate-foot" id="brandPwdEntry"><a id="goBrandPwd">使用品牌账号密码登录</a></div>
+        <div id="brandPwdWrap" style="display:none">
+          <input type="text" class="gate-input" id="brandAccount" placeholder="账号名或邮箱"
+                 autocomplete="username" autocapitalize="none" spellcheck="false">
+          <input type="password" class="gate-input" id="brandPwd" placeholder="品牌账号密码" autocomplete="current-password">
+          <button class="gate-btn" id="brandPwdBtn"><span class="lbl">登录</span></button>
+          <div class="gate-foot"><a id="brandPwdMode">还没有品牌账号？注册</a></div>
+          <div class="gate-foot"><a id="brandPwdBack">返回邮箱验证码登录</a></div>
+        </div>
+        <span class="gate-back" id="emailBack">返回云盘本地账号登录</span>
       </div>
 
       <div class="gate-err" id="gateErr"></div>
@@ -324,7 +333,9 @@ const S = {
   uploads: [],              // 上传队列
   downloads: [],            // 下载任务（JS 流式拉取，可暂停/继续）
   uploading: false,
-  account: null             // 当前账号（/api/account 的返回）
+  account: null,            // 当前账号（/api/account 的返回）
+  brandProof: '',           // 品牌账号敏感操作 stepup token（仅内存，5 分钟）
+  brandProofUntil: 0
 };
 
 const saveView = v => { try { localStorage.setItem('sunlight.view', v); } catch (_) {} };
@@ -350,6 +361,8 @@ const currentDirName = () => (S.current ? S.current.name : '全部文件');
 function lockGate(msg) {
   S.token = '';
   S.account = null;
+  S.brandProof = '';
+  S.brandProofUntil = 0;
   try { sessionStorage.removeItem('sunlight.token'); } catch (_) {}
   $('app').classList.remove('on');
   $('gate').classList.remove('off');
@@ -391,6 +404,15 @@ async function api(path, opts = {}) {
   const headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (S.token) headers['Authorization'] = 'Bearer ' + S.token;
+  const sensitiveApi = path === '/api/account/storage'
+    || path === '/api/account/password'
+    || path.startsWith('/api/admin/oss');
+  if (sensitiveApi && S.brandProof && S.brandProofUntil > Date.now()) {
+    headers['X-Sunlight-Stepup'] = S.brandProof;
+  } else if (sensitiveApi && S.brandProof) {
+    S.brandProof = '';
+    S.brandProofUntil = 0;
+  }
 
   const resp = await fetch(path, {
     method: opts.method || 'GET',
@@ -407,7 +429,10 @@ async function api(path, opts = {}) {
   let data = null;
   try { data = await resp.json(); } catch (_) {}
   if (!resp.ok || !data || data.ok === false) {
-    throw new Error((data && data.error) || ('请求失败（' + resp.status + '）'));
+    const e = new Error((data && data.error) || ('请求失败（' + resp.status + '）'));
+    e.status = resp.status;
+    e.needStepup = !!(data && data.needStepup);
+    throw e;
   }
   return data;
 }
@@ -3025,6 +3050,12 @@ function gotoStep(n) {
   } else if (n === 3) {
     setTimeout(() => $('suUser').focus(), 60);
   } else if (n === 4) {
+    $('emailSendBtn').style.display = '';
+    $('emailCodeWrap').style.display = 'none';
+    $('brandPwdEntry').style.display = '';
+    $('brandPwdWrap').style.display = 'none';
+    $('emailBack').style.display = '';
+    $('email').style.display = '';
     setTimeout(() => $('email').focus(), 60);
   } else {
     $('code').value = '';
@@ -3214,6 +3245,71 @@ async function submitEmailLogin() {
   }
 }
 
+let brandPwdRegisterMode = false;
+
+function showBrandPassword(register) {
+  brandPwdRegisterMode = !!register;
+  $('email').style.display = 'none';
+  $('emailSendBtn').style.display = 'none';
+  $('emailCodeWrap').style.display = 'none';
+  $('brandPwdEntry').style.display = 'none';
+  $('emailBack').style.display = 'none';
+  $('brandPwdWrap').style.display = 'block';
+  $('brandPwdBtn').innerHTML = `<span class="lbl">${brandPwdRegisterMode ? '注册品牌账号' : '登录'}</span>`;
+  $('brandPwdMode').textContent = brandPwdRegisterMode ? '已有品牌账号？登录' : '还没有品牌账号？注册';
+  $('brandAccount').placeholder = brandPwdRegisterMode ? '设置账号名（3–32 位字母数字）' : '账号名或邮箱';
+  $('brandAccount').autocomplete = brandPwdRegisterMode ? 'username' : 'username';
+  $('brandPwd').placeholder = brandPwdRegisterMode ? '设置品牌账号密码（至少 8 位）' : '品牌账号密码';
+  $('brandPwd').autocomplete = brandPwdRegisterMode ? 'new-password' : 'current-password';
+  $('brandAccount').value = '';
+  $('brandPwd').value = '';
+  gateErrEl.classList.remove('on');
+  $('brandAccount').focus();
+}
+
+async function submitBrandPassword() {
+  const account = $('brandAccount').value.trim();
+  const password = $('brandPwd').value;
+  if (!account) return gateErr(brandPwdRegisterMode ? '请设置账号名' : '请输入账号名或邮箱');
+  if (!password) return gateErr('请输入品牌账号密码');
+  if (brandPwdRegisterMode && !/^[a-zA-Z0-9._-]{3,32}$/.test(account)) {
+    return gateErr('账号名需 3–32 位，只能使用字母、数字、点、下划线和连字符');
+  }
+  if (brandPwdRegisterMode && password.length < 8) return gateErr('密码至少 8 位');
+  const btn = $('brandPwdBtn');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+  gateErrEl.classList.remove('on');
+  try {
+    const path = brandPwdRegisterMode ? '/api/brand/password/register' : '/api/brand/password/login';
+    const { status, data } = await authPost(path, brandPwdRegisterMode
+      ? { username: account, password }
+      : { account, password });
+    if (status === 200 && data.access_token) {
+      S.token = data.access_token;
+      saveToken(data.access_token);
+      saveLastUser(data.user && (data.user.email || data.user.username) || account);
+      unlock();
+      await boot();
+      toast(data.is_new_user ? '品牌账号已创建并登录' : '登录成功');
+      returnToNext();
+      return;
+    }
+    const messages = {
+      account_exists: '该邮箱已经注册，请直接登录',
+      registration_closed: '当前不开放注册，请直接登录',
+      locked: '尝试次数过多，请 15 分钟后再试',
+      unauthorized: '账号名、邮箱或密码不正确',
+      bad_request: brandPwdRegisterMode ? '请检查账号名和密码（密码至少 8 位）' : '请检查账号和密码'
+    };
+    gateErr(messages[data.error] || data.error || `服务异常（${status}）`);
+  } catch (e) {
+    if (!e.handled) gateErr('无法连接品牌账号服务：' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = `<span class="lbl">${brandPwdRegisterMode ? '注册品牌账号' : '登录'}</span>`;
+  }
+}
+
 function saveToken(t) {
   try { sessionStorage.setItem('sunlight.token', t); } catch (_) {}
 }
@@ -3274,6 +3370,11 @@ $('email').addEventListener('keydown', e => {
   }
 });
 $('emailCode').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitEmailLogin(); } });
+$('goBrandPwd').addEventListener('click', () => showBrandPassword(false));
+$('brandPwdMode').addEventListener('click', () => showBrandPassword(!brandPwdRegisterMode));
+$('brandPwdBack').addEventListener('click', () => gotoStep(4));
+$('brandPwdBtn').addEventListener('click', submitBrandPassword);
+$('brandPwd').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitBrandPassword(); } });
 
 $('codeBtn').addEventListener('click', submitCode);
 $('code').addEventListener('input', e => {
@@ -3526,6 +3627,137 @@ function doLogout() {
    两段式：先验证身份（step-up），再进表单。拆开是因为保存时
    令牌可能过期（服务端回"请先完成身份验证"），要能原路再验一次。 */
 
+const BRAND_ERROR_TEXT = {
+  invalid_code: '验证码不正确或已过期',
+  invalid_password: '密码不正确',
+  password_not_set: '该账号还没有设置密码，请先使用邮箱验证码',
+  rate_limited: '操作太频繁，请稍后再试',
+  mail_failed: '验证邮件发送失败，请稍后重试',
+  locked: '尝试次数过多，请 15 分钟后再试',
+  unauthorized: '登录状态已失效，请重新登录'
+};
+const brandErrText = e => BRAND_ERROR_TEXT[e && e.message] || (e && e.message) || '操作失败';
+
+/**
+ * 品牌账号敏感操作验证：默认邮箱验证码；设置了密码才显示“改用密码”。
+ * 中台请求由云盘服务端代理，stepup token 只存 JS 内存，5 分钟失效。
+ */
+async function openBrandVerify(title, after) {
+  let security = { has_password: false, email: null, username: '' };
+  try {
+    security = await api('/api/brand/security');
+    if (S.account) S.account.hasPassword = !!security.has_password;
+  } catch (_) {
+    // 读取失败仍允许邮箱验证；不把密码入口展示成可用。
+  }
+  const hasEmail = !!security.email;
+  const canUsePassword = !!security.has_password;
+
+  openSheet(`
+    <h3>${esc(title)}</h3>
+    <p class="hint">${hasEmail
+      ? '这是敏感操作，需要先确认是你本人。默认使用绑定邮箱验证码。'
+      : `账号 @${esc(security.username || '')} 未绑定邮箱，请使用账号密码验证。`}</p>
+    <div class="field">
+      <label for="bvInput" id="bvLabel">邮箱验证码</label>
+      <input class="input" id="bvInput" type="text" inputmode="numeric"
+        autocomplete="one-time-code" maxlength="8" spellcheck="false"
+        placeholder="点击“发送验证码”">
+    </div>
+    <div class="hint" id="bvHint">验证码 5 分钟内有效，单次使用。</div>
+    ${hasEmail && canUsePassword ? '<button class="linkish" id="bvMode" type="button">改用密码验证</button>' : ''}
+    <div class="sheet-act">
+      <button class="btn-ghost" data-x="cancel">取消</button>
+      <button class="btn-ghost" id="bvSend" type="button"><span class="lbl">发送验证码</span></button>
+      <button class="btn" id="bvOk"><span class="lbl">验证并继续</span></button>
+    </div>
+  `);
+
+  let mode = hasEmail ? 'email' : 'password';
+  let sent = false;
+  let cooldown = 0;
+  const input = $('bvInput');
+  const hint = $('bvHint');
+  const sendBtn = $('bvSend');
+  const okBtn = $('bvOk');
+  const modeBtn = $('bvMode');
+  const applyMode = () => {
+    sent = false;
+    input.value = '';
+    input.type = mode === 'password' ? 'password' : 'text';
+    input.inputMode = mode === 'password' ? 'text' : 'numeric';
+    input.maxLength = mode === 'password' ? 128 : 8;
+    input.autocomplete = mode === 'password' ? 'current-password' : 'one-time-code';
+    $('bvLabel').textContent = mode === 'password' ? '账号密码' : '邮箱验证码';
+    input.placeholder = mode === 'password' ? '输入品牌账号密码' : '点击“发送验证码”';
+    hint.textContent = mode === 'password'
+      ? '使用你为品牌账号设置的密码。'
+      : '验证码 5 分钟内有效，单次使用。';
+    sendBtn.style.display = mode === 'password' ? 'none' : '';
+    if (modeBtn) modeBtn.textContent = mode === 'password' ? '改用邮箱验证码' : '改用密码验证';
+  };
+  applyMode();
+
+  const tick = setInterval(() => {
+    if (!document.body.contains(sendBtn)) return clearInterval(tick);
+    if (cooldown <= 0) return;
+    cooldown--;
+    sendBtn.disabled = cooldown > 0;
+    sendBtn.innerHTML = `<span class="lbl">${cooldown > 0 ? `重新发送（${cooldown}s）` : '发送验证码'}</span>`;
+  }, 1000);
+
+  if (modeBtn) modeBtn.addEventListener('click', () => {
+    mode = mode === 'email' ? 'password' : 'email';
+    applyMode();
+    input.focus();
+  });
+
+  const accept = data => {
+    S.brandProof = data.stepup_token;
+    S.brandProofUntil = Date.now() + Math.max(1, (data.expires_in || 300) - 5) * 1000;
+    return after();
+  };
+
+  sendBtn.addEventListener('click', async () => {
+    if (cooldown > 0) return;
+    sendBtn.disabled = true;
+    try {
+      await api('/api/brand/stepup/start', { method: 'POST', body: '{}' });
+      sent = true;
+      cooldown = 60;
+      input.placeholder = '8 位邮箱验证码';
+      hint.textContent = '验证码已发送到绑定邮箱。';
+      toast('验证码已发送，请查收邮箱');
+      input.focus();
+    } catch (e) {
+      toast(brandErrText(e), true);
+    } finally {
+      if (cooldown <= 0) sendBtn.disabled = false;
+    }
+  });
+
+  const submit = async () => {
+    const value = input.value.trim();
+    if (!value) return toast(mode === 'password' ? '请输入账号密码' : '请输入邮箱验证码', true);
+    okBtn.disabled = true;
+    okBtn.innerHTML = '<span class="spin"></span>';
+    try {
+      const data = mode === 'password'
+        ? await api('/api/brand/stepup/password', { method: 'POST', body: JSON.stringify({ password: value }) })
+        : await api('/api/brand/stepup/confirm', { method: 'POST', body: JSON.stringify({ code: value }) });
+      try { await accept(data); } finally { clearInterval(tick); }
+    } catch (e) {
+      toast(brandErrText(e), true);
+      okBtn.disabled = false;
+      okBtn.innerHTML = '<span class="lbl">验证并继续</span>';
+    }
+  };
+
+  okBtn.addEventListener('click', submit);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  input.focus();
+}
+
 /** 身份验证。验证通过后接哪个表单，由 after 指定 */
 function openStepupSheet(title, after) {
   const use2fa = !!(S.account && S.account.totpEnabled);
@@ -3565,10 +3797,16 @@ function openStepupSheet(title, after) {
 }
 
 /* 平台存储配置（owner/admin）：全站默认的桶 */
-function openOssConfig() { openStepupSheet('存储配置', openOssForm); }
+function openOssConfig() {
+  if (S.account && S.account.via === 'external') return openBrandVerify('存储配置', openOssForm);
+  openStepupSheet('存储配置', openOssForm);
+}
 
 /* 我的存储（所有人）：绑定自己的 Bucket，空间与流量自理 */
-function openMyStorage() { openStepupSheet('我的存储', openMyStorageForm); }
+function openMyStorage() {
+  if (S.account && S.account.via === 'external') return openBrandVerify('我的存储', openMyStorageForm);
+  openStepupSheet('我的存储', openMyStorageForm);
+}
 
 /** 存储表单（两处共用）。
     ctx: { title, hint, config, active, save(body), clear(),
@@ -3608,7 +3846,12 @@ function openStorageForm(ctx) {
   `);
 
   const expired = e => {
-    if (/身份验证/.test(e.message || '')) { ctx.onExpired(); return true; }
+    if (e && (e.needStepup || /身份验证/.test(e.message || ''))) {
+      S.brandProof = '';
+      S.brandProofUntil = 0;
+      ctx.onExpired();
+      return true;
+    }
     return false;
   };
 
@@ -3678,7 +3921,9 @@ async function openOssForm() {
     save: b => api('/api/admin/oss', { method: 'POST', body: JSON.stringify(b) }),
     clear: () => api('/api/admin/oss', { method: 'DELETE' }),
     onSaved: () => { S.meta.uploadReady = true; },
-    onExpired: () => openStepupSheet('存储配置', openOssForm),
+    onExpired: () => S.account && S.account.via === 'external'
+      ? openBrandVerify('存储配置', openOssForm)
+      : openStepupSheet('存储配置', openOssForm),
     reopen: openOssForm,
     clearToast: '已清除页面配置，回落到 .env'
   });
@@ -3701,7 +3946,9 @@ async function openMyStorageForm() {
     save: b => api('/api/account/storage', { method: 'PUT', body: JSON.stringify(b) }),
     clear: () => api('/api/account/storage', { method: 'DELETE' }),
     onSaved: () => { if (S.account) S.account.uploadReady = true; },
-    onExpired: () => openStepupSheet('我的存储', openMyStorageForm),
+    onExpired: () => S.account && S.account.via === 'external'
+      ? openBrandVerify('我的存储', openMyStorageForm)
+      : openStepupSheet('我的存储', openMyStorageForm),
     reopen: openMyStorageForm,
     clearToast: '已解除绑定（你 Bucket 中的原文件仍保留，但将无法通过本站下载）'
   });
@@ -4013,6 +4260,58 @@ function openAccount() {
 /* ---- 修改密码 ---- */
 
 function openChangePassword() {
+  if (S.account && S.account.via === 'external') {
+    return openBrandVerify(S.account.hasPassword ? '修改密码' : '设置密码', openBrandPasswordForm);
+  }
+  openLocalChangePassword();
+}
+
+/** 品牌账号：设置或修改密码。身份已由 openBrandVerify 验证，密码由中台保存。 */
+function openBrandPasswordForm() {
+  const min = 8;
+  openSheet(`
+    <h3>${S.account && S.account.hasPassword ? '修改密码' : '设置密码'}</h3>
+    <p class="hint">默认登录方式是邮箱验证码；设置密码后可同时在桌面端和网页用账号密码登录。
+      修改后其他设备上的登录会失效，当前设备保留。</p>
+    <div class="field">
+      <label for="bpNew">新密码</label>
+      <input type="password" class="input" id="bpNew" autocomplete="new-password">
+    </div>
+    <div class="field">
+      <label for="bpNew2">再输一遍</label>
+      <input type="password" class="input" id="bpNew2" autocomplete="new-password">
+    </div>
+    <div class="sheet-act">
+      <button class="btn-ghost" data-x="cancel">取消</button>
+      <button class="btn" id="bpOk"><span class="lbl">保存密码</span></button>
+    </div>
+  `);
+
+  $('bpOk').addEventListener('click', async () => {
+    const next = $('bpNew').value;
+    if (next.length < min) return toast(`新密码至少 ${min} 位`, true);
+    if (next !== $('bpNew2').value) return toast('两次输入的新密码不一样', true);
+    const btn = $('bpOk');
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+    try {
+      await api('/api/account/password', { method: 'POST', body: JSON.stringify({ next }) });
+      closeSheet();
+      if (S.account) S.account.hasPassword = true;
+      toast('密码已保存，之后可用账号密码登录');
+      loadAccount();
+    } catch (e) {
+      if (e.needStepup || /身份验证/.test(e.message || '')) {
+        S.brandProof = '';
+        S.brandProofUntil = 0;
+        return openBrandVerify('修改密码', openBrandPasswordForm);
+      }
+      toast(brandErrText(e), true);
+      btn.disabled = false; btn.innerHTML = '<span class="lbl">保存密码</span>';
+    }
+  });
+}
+
+function openLocalChangePassword() {
   const min = S.meta.passwordMin || 8;
 
   openSheet(`

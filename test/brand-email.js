@@ -38,6 +38,10 @@ function ck(label, got, want) {
     req.on('end', () => {
       const input = body ? JSON.parse(body) : {};
       res.setHeader('content-type', 'application/json');
+      if (req.url === '/auth/introspect') {
+        res.end(JSON.stringify({ active: true }));
+        return;
+      }
       if (req.url === '/auth/email/start') {
         res.end(JSON.stringify({ ok: true }));
         return;

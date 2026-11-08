@@ -37,7 +37,7 @@ const { seal, unseal } = ossconfig;
 const scope = require('./lib/scope');
 const qrcode = require('./lib/qrcode');
 const preview = require('./lib/preview');
-const { verifyExternalToken } = require('./lib/external-auth');
+const { verifyExternalToken, verifyStepupToken } = require('./lib/external-auth');
 const { trackRequest } = require('./lib/reqguard');
 
 const app = express();
@@ -153,6 +153,39 @@ function setSessionCookie(req, res, token, maxAge) {
   res.append('Set-Cookie', bits.join('; '));
 }
 
+const externalIntrospectCache = new Map(); // token hash -> { active, until }
+
+async function externalSessionActive(token) {
+  const key = crypto.createHash('sha256').update(token).digest('hex');
+  const hit = externalIntrospectCache.get(key);
+  if (hit && hit.until > Date.now()) return hit.active;
+  let active = false;
+  try {
+    const response = await fetch(`${CFG.externalIdUrl}/auth/introspect`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token }),
+      signal: AbortSignal.timeout(3000)
+    });
+    if (response.ok) {
+      const data = await response.json().catch(() => ({}));
+      active = data.active === true;
+    }
+  } catch (e) {
+    console.warn(`[brand] introspect failed: ${e.message}`);
+    return false;
+  }
+  externalIntrospectCache.set(key, {
+    active,
+    until: Date.now() + Math.max(0, CFG.externalIntrospectTtl)
+  });
+  if (externalIntrospectCache.size > 5000) {
+    const now = Date.now();
+    for (const [k, v] of externalIntrospectCache) if (v.until <= now) externalIntrospectCache.delete(k);
+  }
+  return active;
+}
+
 const externalAvatarSync = new Map();
 
 async function syncExternalAvatar(claims, user) {
@@ -213,11 +246,14 @@ async function authOf(req) {
   const bt = auth.bearer(req);
   if (bt && CFG.externalAuthEnabled && CFG.externalJwtSecret) {
     const claims = verifyExternalToken(CFG, bt);
-    if (claims) {
+    if (claims && await externalSessionActive(bt)) {
       const u = await users.upsertExternal(claims);
       const synced = await syncExternalAvatar(claims, u);
       if (!synced || users.isDisabled(synced)) return null;
-      return { token: bt, expire: null, userId: synced.id, user: synced, via: 'external' };
+      return {
+        token: bt, expire: null, userId: synced.id, user: synced, via: 'external',
+        externalSub: claims.sub, externalDid: claims.did
+      };
     }
   }
   return null;
@@ -229,6 +265,27 @@ const requireAuth = (req, res, next) => {
     req.auth = a;
     next();
   }).catch(next);
+};
+
+/**
+ * 敏感操作（我的存储、修改密码）的身份验证。
+ * 本地账号沿用内存 step-up；品牌账号必须携带中台刚刚签发、绑定同一用户与设备的
+ * stepup token。裸 access bearer 只证明"登录着"，不证明"本人刚刚在场"。
+ */
+function sensitiveVerified(req) {
+  if (req.auth.via === 'external') {
+    const raw = req.headers['x-sunlight-stepup'];
+    const claims = verifyStepupToken(CFG, raw);
+    return !!claims && claims.sub === req.auth.externalSub && claims.did === req.auth.externalDid;
+  }
+  return stepupOk(req.auth.userId);
+}
+
+const requireSensitive = (req, res, next) => {
+  if (!sensitiveVerified(req)) {
+    return fail(res, 403, '请先完成身份验证', { needStepup: true });
+  }
+  next();
 };
 
 /** 当前用户视角的文件树。所有文件路由都从这里拿 */
@@ -407,12 +464,30 @@ app.get('/api/site', (req, res) => {
   });
 });
 
-async function forwardBrandAuth(res, path, body) {
+/** 中台据此按真实客户端 IP 限流；HMAC 防止客户端直连时伪造该头。 */
+function brandClientIpHeaders(ip) {
+  if (!ip || !CFG.externalJwtSecret) return {};
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = crypto.createHmac('sha256', CFG.externalJwtSecret)
+    .update(`${ip}|${ts}`)
+    .digest('hex');
+  return {
+    'x-sunlight-client-ip': ip,
+    'x-sunlight-client-ip-ts': String(ts),
+    'x-sunlight-client-ip-sig': sig
+  };
+}
+
+async function forwardBrandAuth(res, path, body, token, method = 'POST', clientIp = '') {
   try {
     const response = await fetch(`${CFG.externalIdUrl}${path}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      method,
+      headers: {
+        ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...brandClientIpHeaders(clientIp)
+      },
+      body: method === 'POST' ? JSON.stringify(body || {}) : undefined,
       signal: AbortSignal.timeout(10000)
     });
     const data = await response.json().catch(() => ({}));
@@ -423,15 +498,43 @@ async function forwardBrandAuth(res, path, body) {
 }
 
 app.post('/api/brand/email/start', wrap(async (req, res) => {
-  await forwardBrandAuth(res, '/auth/email/start', req.body || {});
+  await forwardBrandAuth(res, '/auth/email/start', req.body || {}, null, 'POST', getIp(req));
 }));
 
 app.post('/api/brand/email/confirm', wrap(async (req, res) => {
-  await forwardBrandAuth(res, '/auth/email/confirm', req.body || {});
+  await forwardBrandAuth(res, '/auth/email/confirm', req.body || {}, null, 'POST', getIp(req));
+}));
+
+app.post('/api/brand/password/login', wrap(async (req, res) => {
+  await forwardBrandAuth(res, '/auth/password/login', req.body || {}, null, 'POST', getIp(req));
+}));
+
+app.post('/api/brand/password/register', wrap(async (req, res) => {
+  await forwardBrandAuth(res, '/auth/password/register', req.body || {}, null, 'POST', getIp(req));
 }));
 
 app.post('/api/brand/totp/login', wrap(async (req, res) => {
-  await forwardBrandAuth(res, '/auth/totp/login', req.body || {});
+  await forwardBrandAuth(res, '/auth/totp/login', req.body || {}, null, 'POST', getIp(req));
+}));
+
+app.get('/api/brand/security', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
+  await forwardBrandAuth(res, '/account/security', null, req.auth.token, 'GET', getIp(req));
+}));
+
+app.post('/api/brand/stepup/start', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
+  await forwardBrandAuth(res, '/auth/stepup/start', {}, req.auth.token, 'POST', getIp(req));
+}));
+
+app.post('/api/brand/stepup/confirm', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
+  await forwardBrandAuth(res, '/auth/stepup/confirm', req.body || {}, req.auth.token, 'POST', getIp(req));
+}));
+
+app.post('/api/brand/stepup/password', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
+  await forwardBrandAuth(res, '/auth/stepup/password', req.body || {}, req.auth.token, 'POST', getIp(req));
 }));
 
 /* ================================================================
@@ -604,6 +707,16 @@ app.post('/api/account/avatar/clear', requireAuth, wrap(async (req, res) => {
 app.post('/api/account/password', requireAuth, wrap(async (req, res) => {
   const b = req.body || {};
   const me = req.auth.user;
+
+  if (req.auth.via === 'external') {
+    if (!sensitiveVerified(req)) {
+      return fail(res, 403, '请先完成身份验证', { needStepup: true });
+    }
+    return forwardBrandAuth(res, '/account/password', {
+      next: b.next,
+      stepup_token: req.headers['x-sunlight-stepup']
+    }, req.auth.token, 'POST', getIp(req));
+  }
 
   if (!users.checkPasswordOf(me, b.current)) {
     auth.rateFail(auth.bucketKey('chpwd', getIp(req)), CFG.attemptWindow);
@@ -821,10 +934,8 @@ app.get('/api/admin/oss', requireAuth, requireOssAdmin(false), (req, res) => {
 });
 
 /** 保存并测试连接。测试不过就不落盘 —— 存一份连不上的配置没有意义 */
-app.post('/api/admin/oss', requireAuth, requireOssAdmin(true), wrap(async (req, res) => {
+app.post('/api/admin/oss', requireAuth, requireOssAdmin(true), requireSensitive, wrap(async (req, res) => {
   const me = req.auth.user;
-  if (!stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
-
   const prev = ossconfig.getEntry(ossconfig.PLATFORM);
   const cfg = ossconfig.validate(req.body || {}, prev);
 
@@ -841,10 +952,8 @@ app.post('/api/admin/oss', requireAuth, requireOssAdmin(true), wrap(async (req, 
 }));
 
 /** 清掉页面配置，回落到 .env（如果 .env 里有） */
-app.delete('/api/admin/oss', requireAuth, requireOssAdmin(true), wrap(async (req, res) => {
+app.delete('/api/admin/oss', requireAuth, requireOssAdmin(true), requireSensitive, wrap(async (req, res) => {
   const me = req.auth.user;
-  if (!stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
-
   const removed = ossconfig.deleteEntry(ossconfig.PLATFORM);
   console.log(`[oss] ${me.username} 清除了页面配置（${removed ? '原本存在' : '本来就没有'}） ip=${getIp(req)}`);
   const a = ossconfig.active();
@@ -868,10 +977,8 @@ app.get('/api/account/storage', requireAuth, (req, res) => {
   ok(res, { bound: !!e, config: e ? ossconfig.masked(e) : null });
 });
 
-app.put('/api/account/storage', requireAuth, wrap(async (req, res) => {
+app.put('/api/account/storage', requireAuth, requireSensitive, wrap(async (req, res) => {
   const me = req.auth.user;
-  if (req.auth.via !== 'external' && !stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
-
   const prev = ossconfig.getEntry(me.id);
   const cfg = ossconfig.validate(req.body || {}, prev);
   try {
@@ -885,9 +992,8 @@ app.put('/api/account/storage', requireAuth, wrap(async (req, res) => {
   ok(res, { config: ossconfig.masked(cfg) });
 }));
 
-app.delete('/api/account/storage', requireAuth, wrap(async (req, res) => {
+app.delete('/api/account/storage', requireAuth, requireSensitive, wrap(async (req, res) => {
   const me = req.auth.user;
-  if (req.auth.via !== 'external' && !stepupOk(me.id)) return fail(res, 403, '请先完成身份验证', { needStepup: true });
   const removed = ossconfig.deleteEntry(me.id);
   console.log(`[storage] ${me.username} 解除自己的存储绑定（${removed ? '原本存在' : '本来就没有'}） ip=${getIp(req)}`);
   ok(res, {});

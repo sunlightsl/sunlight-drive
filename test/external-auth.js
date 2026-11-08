@@ -68,6 +68,11 @@ const claimsFor = (sub, email, exp) => ({
   exp: exp !== undefined ? exp : Math.floor(Date.now() / 1000) + 7200
 });
 
+const stepupFor = (sub, did = 'dev-test') => signJwt(JWT_SECRET, {
+  sub, did, typ: 'stepup', iss: 'walksunlight-id',
+  exp: Math.floor(Date.now() / 1000) + 300
+});
+
 /* ---------- HTTP 小工具（对齐 test/e2e.js） ---------- */
 let PORT = 0;
 
@@ -110,6 +115,11 @@ function readUsers() {
   const BRAND_AVATAR = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
   const brandCalls = [];
   const brand = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/auth/introspect') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"active":true}');
+      return;
+    }
     if (req.method === 'GET' && req.url === '/avatars/idp_alice_0001') {
       res.writeHead(200, { 'content-type': 'image/png' });
       res.end(Buffer.from(BRAND_AVATAR.split(',')[1], 'base64'));
@@ -161,13 +171,26 @@ function readUsers() {
     ck('账号对外带 externalId（绑定状态可展示）', me.json.account.externalId, ALICE.sub);
     ck('品牌头像同步到云盘账号', me.json.account.avatar, BRAND_AVATAR);
 
-    const storage = await fetch(`http://127.0.0.1:${PORT}/api/account/storage`, {
+    const storageBody = JSON.stringify({ region: 'oss-cn-hangzhou', bucket: 'fake-bucket', keyId: 'fakekeyid', keySecret: 'fakesecret1234567890', prefix: 'drive' });
+    const blocked = await fetch(`http://127.0.0.1:${PORT}/api/account/storage`, {
       method: 'PUT',
       headers: { authorization: `Bearer ${aliceJwt}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ region: 'oss-cn-hangzhou', bucket: 'fake-bucket', keyId: 'fakekeyid', keySecret: 'fakesecret1234567890', prefix: 'drive' })
+      body: storageBody
+    });
+    ck('品牌 JWT 裸 token 不再放行敏感存储', blocked.status, 403);
+    ck('响应要求二次验证', (await blocked.json()).needStepup, true);
+
+    const storage = await fetch(`http://127.0.0.1:${PORT}/api/account/storage`, {
+      method: 'PUT',
+      headers: {
+        authorization: `Bearer ${aliceJwt}`,
+        'content-type': 'application/json',
+        'x-sunlight-stepup': stepupFor(ALICE.sub)
+      },
+      body: storageBody
     });
     const storageJson = await storage.json();
-    ck('品牌 JWT 可进入存储校验而非被 stepup 拦住', storage.status, 400);
+    ck('同用户同设备的 stepup 可进入存储校验', storage.status, 400);
     ck('存储校验走到 OSS 连接测试', (storageJson.error || '').includes('连接测试失败'), true);
   }
 
@@ -199,14 +222,20 @@ function readUsers() {
     ck('清除同步调用中台', brandCalls.filter(c => c.method === 'POST').length, 2);
   }
 
-  section('关闭注册只拦截新品牌账号');
+  section('云盘本地关闭注册不影响品牌账号开户');
   {
     CFG.registrationOpen = false;
     const closedJwt = signJwt(JWT_SECRET, claimsFor('idp_closed_new', 'closed@example.com'));
     const r = await GET('/api/tree', { token: closedJwt });
-    ck('关闭注册时新品牌账号 403', r.status, 403);
-    ck('未创建影子账号', readUsers().some(u => u.externalId === 'idp_closed_new'), false);
+    ck('品牌中台已接受的身份可首访云盘', r.status, 200);
+    ck('创建对应影子账号', readUsers().some(u => u.externalId === 'idp_closed_new'), true);
     ck('已有品牌账号仍可登录', (await GET('/api/tree', { token: aliceJwt })).status, 200);
+    const localSignup = await fetch(`http://127.0.0.1:${PORT}/api/signup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'local-closed-user', password: 'closed-pass-123' })
+    });
+    ck('云盘本地注册仍关闭', localSignup.status, 403);
     CFG.registrationOpen = true;
   }
 
