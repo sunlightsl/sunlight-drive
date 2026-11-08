@@ -2050,30 +2050,60 @@ async function directMultipartUpload(job) {
   const pending = [];
   for (let n = 1; n <= partCount; n++) if (!done.has(n)) pending.push(n);
 
+  /* 失败原因要留住：全是"浏览器拿不到结果"（连不上 / 拿不到 ETag）= 跨域没配好，
+     这种情况可以整份退回服务器中转；有 HTTP 状态码则是桶侧拒绝，回退也救不了。 */
+  let corsFails = 0, httpFails = 0, lastStatus = 0;
+
+  /* 重试前换一张新签名：分片 URL 只有 15 分钟，慢链路上一批 100 片可能跑不完 */
+  const signOne = async n => {
+    try {
+      const r = await api('/api/upload/mpart/sign', {
+        method: 'POST',
+        body: JSON.stringify({ uploadId: m.uploadId, partNumbers: [n] })
+      });
+      return (r.urls[0] && r.urls[0].url) || null;
+    } catch (_) {
+      return null; // 拿不到就沿用旧 URL，至少不把这次重试也弄挂
+    }
+  };
+
   const putPart = async (n, url) => {
     const blob = job.file.slice((n - 1) * partSize, Math.min(n * partSize, total));
     for (let attempt = 0; attempt < 3; attempt++) {
       if (job.pauseFlag) return null;
-      const etag = await new Promise(resolve => {
+      if (attempt > 0) url = (await signOne(n)) || url;
+      const out = await new Promise(resolve => {
         const xhr = new XMLHttpRequest();
         xhr.open('PUT', url, true);
+        /* 不设超时的话，连接卡死会永远挂在这里，进度条也不动 */
+        xhr.timeout = 10 * 60 * 1000;
         xhr.upload.onprogress = e => { inflight.set(n, e.loaded); tick(); };
         xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) return resolve(xhr.getResponseHeader('ETag'));
-          resolve(null);
+          if (xhr.status >= 200 && xhr.status < 300) {
+            const etag = xhr.getResponseHeader('ETag');
+            /* 2xx 却读不到 ETag：跨域没把 ETag 放进「暴露 Headers」，
+               分片其实传上去了，但浏览器拿不到凭据，合并/续传都用不了 */
+            return resolve(etag ? { etag } : { noEtag: true });
+          }
+          resolve({ status: xhr.status });
         };
-        xhr.onerror = () => resolve(null);
+        xhr.onerror = () => resolve({ net: true });
+        xhr.ontimeout = () => resolve({ net: true });
         /* 暂停会 abort：把这条片当没传过，断点在 localStorage / OSS 那边都还在 */
-        xhr.onabort = () => resolve(null);
+        xhr.onabort = () => resolve({ net: true });
         xhr.send(blob);
       });
-      if (etag || job.pauseFlag) return etag;
+      if (out.etag) return out.etag;
+      if (job.pauseFlag) return null;
+      if (out.net || out.noEtag) corsFails++;
+      else { httpFails++; lastStatus = out.status || 0; }
       await new Promise(r => setTimeout(r, 600 * (attempt + 1)));
     }
     return null;
   };
 
-  /* 签名按 100 片一批拿，签完立即用 —— 15 分钟时效足够 200 片跑完 */
+  /* 签名按 100 片一批拿。慢链路上一批可能超过签名有效期，
+     所以单片失败重试时会单独换新签名（见 signOne），不靠"够快"这个假设 */
   for (let i = 0; i < pending.length; i += 100) {
     if (job.pauseFlag) { job.status = 'paused'; renderUploads(); return true; }
     const batch = pending.slice(i, i + 100);
@@ -2120,9 +2150,23 @@ async function directMultipartUpload(job) {
       return true;
     }
     if (results.size < batch.length) {
-      /* 有片最终失败：断点已存，重传同一文件可续 */
+      /* 一片都没成、而且全是"浏览器拿不到结果"（连不上 / 读不到 ETag）：跨域没配好。
+         小文件有单件回退，大文件只能在这里交回上层走服务器中转；
+         否则用户看到的只有一句「部分分片上传失败」，指不到真正的原因。 */
+      if (done.size === 0 && corsFails > 0 && httpFails === 0) {
+        try {
+          await api('/api/upload/mpart/abort', {
+            method: 'POST',
+            body: JSON.stringify({ uploadId: m.uploadId })
+          });
+        } catch (_) { /* 收不掉也没关系，OSS 侧 48 小时会回收 */ }
+        localStorage.removeItem(mpKey);
+        return 'fallback';
+      }
       job.status = 'fail';
-      job.error = '部分分片上传失败，重新上传该文件将从断点继续';
+      job.error = (httpFails && !corsFails)
+        ? `分片被对象存储拒绝（HTTP ${lastStatus}），请检查桶的权限与跨域设置`
+        : '分片直传被拦（跨域未配置或未暴露 ETag），重新上传该文件将从断点继续';
       renderUploads();
       return true;
     }
@@ -3808,6 +3852,9 @@ function openStorageForm(ctx) {
   openSheet(`
     <h3>${esc(ctx.title)}</h3>
     <p class="hint">${esc(ctx.hint)}</p>
+    ${ctx.corsHint ? `<p class="hint">用自己的桶还需要在<b>桶 → 数据安全 → 跨域设置</b>里放行本站域名
+      （来源 <b>${location.origin}</b>，方法 PUT/GET/HEAD，暴露头 ETag）。
+      不配的话上传会退回经服务器中转，大文件会明显变慢，超时还会失败。</p>` : ''}
     <div class="fgrid">
       <div class="field"><label for="ocRegion">Region</label>
         <input class="input" id="ocRegion" placeholder="oss-cn-hangzhou" value="${esc(c.region || '')}"></div>
@@ -3932,6 +3979,7 @@ async function openMyStorageForm() {
   openStorageForm({
     title: '我的存储',
     hint: '绑定自己的 Bucket 后，文件将存入你自己的 OSS，空间与流量由你的账户承担，平台配额不再适用。',
+    corsHint: true,
     config: d.config,
     active: !!d.bound,
     save: b => api('/api/account/storage', { method: 'PUT', body: JSON.stringify(b) }),
