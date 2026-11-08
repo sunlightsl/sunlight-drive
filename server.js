@@ -252,7 +252,7 @@ async function authOf(req) {
       if (!synced || users.isDisabled(synced)) return null;
       return {
         token: bt, expire: null, userId: synced.id, user: synced, via: 'external',
-        externalSub: claims.sub, externalDid: claims.did
+        externalSub: claims.sub, externalDid: claims.did, externalEmail: claims.email || ''
       };
     }
   }
@@ -478,7 +478,11 @@ function brandClientIpHeaders(ip) {
   };
 }
 
-async function forwardBrandAuth(res, path, body, token, method = 'POST', clientIp = '') {
+/**
+ * 转发到中台并原样回吐。返回 {status, data}，网络失败时 data 为 null。
+ * 需要在中台应答之后再做点事（例如记住绑定结果）的调用方用这个。
+ */
+async function callBrandAuth(path, body, token, method = 'POST', clientIp = '') {
   try {
     const response = await fetch(`${CFG.externalIdUrl}${path}`, {
       method,
@@ -491,10 +495,17 @@ async function forwardBrandAuth(res, path, body, token, method = 'POST', clientI
       signal: AbortSignal.timeout(10000)
     });
     const data = await response.json().catch(() => ({}));
-    res.status(response.status).json(data);
+    return { status: response.status, data };
   } catch (_) {
-    fail(res, 502, '品牌账号服务暂时不可用');
+    return { status: 502, data: null };
   }
+}
+
+async function forwardBrandAuth(res, path, body, token, method = 'POST', clientIp = '') {
+  const r = await callBrandAuth(path, body, token, method, clientIp);
+  if (!r.data) return fail(res, 502, '品牌账号服务暂时不可用');
+  res.status(r.status).json(r.data);
+  return r;
 }
 
 app.post('/api/brand/email/start', wrap(async (req, res) => {
@@ -545,7 +556,13 @@ app.post('/api/brand/account/email/start', requireAuth, wrap(async (req, res) =>
 
 app.post('/api/brand/account/email/confirm', requireAuth, wrap(async (req, res) => {
   if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
-  await forwardBrandAuth(res, '/account/email/confirm', req.body || {}, req.auth.token, 'POST', getIp(req));
+  const email = String((req.body && req.body.email) || '').trim().toLowerCase();
+  const r = await callBrandAuth('/account/email/confirm', req.body || {}, req.auth.token, 'POST', getIp(req));
+  if (!r.data) return fail(res, 502, '品牌账号服务暂时不可用');
+  /* 中台确认绑定成功后才记到影子账号：以后 /api/account 与菜单都能直接读到，
+     不必依赖 JWT 里那份会过期的 email 声明 */
+  if (r.status === 200 && email) await users.setBrandEmail(req.auth.externalSub, email);
+  res.status(r.status).json(r.data);
 }));
 
 /* ================================================================
@@ -668,6 +685,8 @@ app.get('/api/account', requireAuth, (req, res) => {
       ...users.pub(req.auth.user),
       /* local = 云盘站内会话；external = 品牌 JWT 桥接会话（桌面端恒为 external） */
       via: req.auth.via || 'local',
+      /* 品牌账号绑定的邮箱；以云盘侧记录为准，JWT 声明只在签发时有值 */
+      email: req.auth.user.brandEmail || '',
       totpPending: pendingTotp(req.auth.user),
       /* 个人视角的上传可用性：绑了自己的桶，平台没配也能传 */
       uploadReady: !!ossconfig.activeFor(req.auth.userId)

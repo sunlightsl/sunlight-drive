@@ -98,6 +98,10 @@ function stepup(sub = 'brand-user-1', did = 'brand-device-1') {
         return;
       }
       if (req.url === '/account/email/confirm') {
+        if (input.email === 'rejected@example.com') {
+          res.writeHead(409).end(JSON.stringify({ error: 'email_already_bound' }));
+          return;
+        }
         res.end(JSON.stringify({ ok: true }));
         return;
       }
@@ -227,6 +231,29 @@ function stepup(sub = 'brand-user-1', did = 'brand-device-1') {
     method: 'POST', body: { email: 'anonymous@example.com' }
   });
   ck('未登录不能发起绑定', anonymousBind.status, 401);
+
+  console.log('\n== 绑定邮箱写回账号状态 ==');
+  /* 不带 email 声明的品牌 JWT：模拟"账号名注册、还没绑邮箱" */
+  const freshToken = sign({
+    sub: 'brand-user-2', username: 'fresh-bind', did: 'brand-device-2', scope: 'full',
+    iss: 'walksunlight-id', exp: now() + 3600
+  });
+  const freshAccount = await request('/api/account', { token: freshToken });
+  ck('未绑定账号 email 为空', freshAccount.json.account.email, '');
+  ck('品牌账号通过 external 识别', freshAccount.json.account.via, 'external');
+
+  const rejectedBind = await request('/api/brand/account/email/confirm', {
+    method: 'POST', token: freshToken, body: { email: 'rejected@example.com', code: '12345678' }
+  });
+  ck('中台拒绝时透传 409', rejectedBind.status, 409);
+  ck('拒绝后仍为未绑定', (await request('/api/account', { token: freshToken })).json.account.email, '');
+
+  const bindOk = await request('/api/brand/account/email/confirm', {
+    method: 'POST', token: freshToken, body: { email: 'Fresh@Example.com', code: '12345678' }
+  });
+  ck('绑定成功 200', bindOk.status, 200);
+  ck('绑定结果写回账号（小写规范化）',
+    (await request('/api/account', { token: freshToken })).json.account.email, 'fresh@example.com');
 
   introspectActive = false;
   await new Promise((resolve) => setTimeout(resolve, 30));

@@ -292,6 +292,7 @@ const I = {
   user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg>',
   key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="3.5"/><path d="M10.2 12.8L20 3M17 6l2 2M14.5 8.5l2 2"/></svg>',
   shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6z"/><path d="M9.2 12l2 2 3.6-3.8"/></svg>',
+  mail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3.5 7.5L12 13l8.5-5.5"/></svg>',
   out: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>'
 };
 
@@ -3561,6 +3562,8 @@ function openAccountMenu(btn) {
   const rows = [
     { k: 'profile', icon: I.user, label: '个人中心' },
     { k: 'pwd', icon: I.key, label: '修改密码' },
+    /* 品牌账号可以后补邮箱；云盘本地账号没有品牌身份，不出现这一项 */
+    ...(a.via === 'external' ? [{ k: 'email', icon: I.mail, label: '绑定邮箱', tail: a.email ? '已绑定' : '未绑定' }] : []),
     { k: '2fa', icon: I.shield, label: '两步验证', tail: a.totpEnabled ? '已开启' : '未开启' },
     /* 我的存储：所有人可绑自己的 Bucket（Mode B） */
     { k: 'mystorage', icon: I.archive, label: '我的存储' },
@@ -3609,12 +3612,138 @@ function openAccountMenu(btn) {
     closeMenu();
     if (k === 'profile') openAccount();
     else if (k === 'pwd') openChangePassword();
+    else if (k === 'email') openBindEmail();
     else if (k === '2fa') openTwoFactor();
     else if (k === 'mystorage') openMyStorage();
     else if (k === 'oss') openOssConfig();
     else if (k === 'users') openUsers();
     else if (k === 'logout') doLogout();
   };
+}
+
+/** 从品牌中台重新读一次邮箱，覆盖本地缓存。绑定/换标签页之后调用。 */
+async function syncBrandEmail() {
+  try {
+    const s = await api('/api/brand/security');
+    applyAccount({ email: s.email || '' });
+    return s.email || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/**
+ * 绑定邮箱：只支持「第一次绑定」，暂不支持换绑。
+ * 必须收到目标邮箱里的验证码才算成功——这就是"这邮箱确实是他的"的唯一证据。
+ * 中台确认后云盘会把邮箱记在影子账号上，所以刷新页面也不会丢状态。
+ */
+function openBindEmail() {
+  const a = S.account || {};
+  if (a.via !== 'external') return toast('当前账号不支持绑定品牌邮箱', true);
+
+  if (a.email) {
+    openSheet(`
+      <h3>邮箱</h3>
+      <p class="hint">已绑定 <b>${esc(a.email)}</b>。邮箱验证码是敏感操作的默认验证方式，也可用于登录。</p>
+      <p class="hint">暂不支持换绑。确需更换请联系站长处理。</p>
+      <div class="sheet-act"><button class="btn" data-x="cancel">关闭</button></div>
+    `);
+    return;
+  }
+
+  openSheet(`
+    <h3>绑定邮箱</h3>
+    <p class="hint">绑定后可用邮箱验证码登录，也能在没有密码时验证敏感操作。</p>
+    <div class="field">
+      <label for="beMail">邮箱地址</label>
+      <input class="input" id="beMail" type="email" autocomplete="email" spellcheck="false"
+        placeholder="you@example.com">
+    </div>
+    <div class="field" id="beCodeWrap" hidden>
+      <label for="beCode">邮件验证码</label>
+      <input class="input" id="beCode" type="text" inputmode="numeric"
+        autocomplete="one-time-code" maxlength="8" spellcheck="false">
+    </div>
+    <div class="hint" id="beHint">先发送验证码，收到邮件后填入即可完成绑定；验证码 10 分钟内有效。</div>
+    <div class="sheet-act">
+      <button class="btn-ghost" data-x="cancel">取消</button>
+      <button class="btn-ghost" id="beSend" type="button"><span class="lbl">发送验证码</span></button>
+      <button class="btn" id="beOk" type="button"><span class="lbl">确认绑定</span></button>
+    </div>
+  `);
+
+  const mailInput = $('beMail');
+  const codeWrap = $('beCodeWrap');
+  const hint = $('beHint');
+  const sendBtn = $('beSend');
+  const okBtn = $('beOk');
+  let sentTo = '';
+  let cooldown = 0;
+
+  const tick = () => {
+    if (cooldown <= 0) {
+      sendBtn.disabled = false;
+      sendBtn.innerHTML = '<span class="lbl">重新发送</span>';
+      return;
+    }
+    sendBtn.disabled = true;
+    sendBtn.innerHTML = `<span class="lbl">${cooldown}s 后重发</span>`;
+    cooldown -= 1;
+    setTimeout(tick, 1000);
+  };
+
+  const send = async () => {
+    const email = mailInput.value.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return toast('请输入有效的邮箱地址', true);
+    sendBtn.disabled = true; sendBtn.innerHTML = '<span class="spin"></span>';
+    try {
+      await api('/api/brand/account/email/start', {
+        method: 'POST',
+        body: JSON.stringify({ email })
+      });
+      sentTo = email;
+      codeWrap.hidden = false;
+      hint.textContent = `验证码已发到 ${email}，10 分钟内有效。`;
+      cooldown = 60;
+      tick();
+      $('beCode').focus();
+    } catch (e) {
+      toast(brandErrText(e), true);
+      sendBtn.disabled = false; sendBtn.innerHTML = '<span class="lbl">发送验证码</span>';
+    }
+  };
+
+  const confirm = async () => {
+    const email = mailInput.value.trim().toLowerCase();
+    if (!sentTo || sentTo !== email) return toast('请先向这个邮箱发送验证码', true);
+    const code = $('beCode').value.trim();
+    if (!/^\d{6,8}$/.test(code)) return toast('请输入邮件里的验证码', true);
+    okBtn.disabled = true; okBtn.innerHTML = '<span class="spin"></span>';
+    try {
+      await api('/api/brand/account/email/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ email, code })
+      });
+      applyAccount({ email });
+      closeSheet();
+      toast('邮箱已绑定');
+    } catch (e) {
+      toast(brandErrText(e), true);
+      okBtn.disabled = false; okBtn.innerHTML = '<span class="lbl">确认绑定</span>';
+      /* 另一种可能：别处刚绑过。以中台为准把状态拉回来 */
+      const actual = await syncBrandEmail();
+      if (actual) {
+        closeSheet();
+        toast(`该账号已绑定 ${actual}`, true);
+      }
+    }
+  };
+
+  sendBtn.addEventListener('click', send);
+  okBtn.addEventListener('click', confirm);
+  mailInput.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
+  $('beCode').addEventListener('keydown', e => { if (e.key === 'Enter') confirm(); });
+  mailInput.focus();
 }
 
 function doLogout() {
@@ -3634,7 +3763,12 @@ const BRAND_ERROR_TEXT = {
   rate_limited: '操作太频繁，请稍后再试',
   mail_failed: '验证邮件发送失败，请稍后重试',
   locked: '尝试次数过多，请 15 分钟后再试',
-  unauthorized: '登录状态已失效，请重新登录'
+  unauthorized: '登录状态已失效，请重新登录',
+  account_exists: '该邮箱已被其他账号使用，请换一个',
+  email_already_bound: '该账号已绑定邮箱，暂不支持换绑',
+  email_not_bound: '该账号还没有绑定邮箱',
+  bad_request: '邮箱地址不合法，请检查后重试',
+  device_pending: '当前设备尚未被信任，暂时不能绑定邮箱'
 };
 const brandErrText = e => BRAND_ERROR_TEXT[e && e.message] || (e && e.message) || '操作失败';
 
