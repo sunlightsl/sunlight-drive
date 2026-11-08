@@ -89,6 +89,18 @@ function stepup(sub = 'brand-user-1', did = 'brand-device-1') {
         res.end(JSON.stringify({ ok: true }));
         return;
       }
+      if (req.url === '/account/email/start') {
+        if (input.email === 'taken@example.com') {
+          res.writeHead(409).end(JSON.stringify({ error: 'account_exists' }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/account/email/confirm') {
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
       res.writeHead(404).end(JSON.stringify({ error: 'not_found' }));
     });
   });
@@ -189,6 +201,32 @@ function stepup(sub = 'brand-user-1', did = 'brand-device-1') {
   });
   ck('改密带 stepup 200', changed.status, 200);
   ck('中台收到新密码', calls.at(-1).input.next, 'new-password-123');
+
+  console.log('\n== 绑定邮箱代理 ==');
+  const bound = await request('/api/brand/account/email/start', {
+    method: 'POST', token: bearer, body: { email: 'bind@example.com' }
+  });
+  ck('绑定邮箱发起 200', bound.status, 200);
+  ck('转发到中台绑定接口', calls.at(-1).url, '/account/email/start');
+  ck('绑定请求携带品牌 bearer', calls.at(-1).auth, `Bearer ${bearer}`);
+  ck('绑定请求带签署的真实 IP', calls.at(-1).clientIpSig.length, 64);
+
+  const takenEmail = await request('/api/brand/account/email/start', {
+    method: 'POST', token: bearer, body: { email: 'taken@example.com' }
+  });
+  ck('邮箱已被占用时透传 409', takenEmail.status, 409);
+  ck('透传中台错误码', takenEmail.json.error, 'account_exists');
+
+  const boundConfirm = await request('/api/brand/account/email/confirm', {
+    method: 'POST', token: bearer, body: { email: 'bind@example.com', code: '12345678' }
+  });
+  ck('绑定邮箱确认 200', boundConfirm.status, 200);
+  ck('确认请求发往中台', calls.at(-1).url, '/account/email/confirm');
+
+  const anonymousBind = await request('/api/brand/account/email/start', {
+    method: 'POST', body: { email: 'anonymous@example.com' }
+  });
+  ck('未登录不能发起绑定', anonymousBind.status, 401);
 
   introspectActive = false;
   await new Promise((resolve) => setTimeout(resolve, 30));

@@ -537,6 +537,17 @@ app.post('/api/brand/stepup/password', requireAuth, wrap(async (req, res) => {
   await forwardBrandAuth(res, '/auth/stepup/password', req.body || {}, req.auth.token, 'POST', getIp(req));
 }));
 
+// 给还没有邮箱的品牌账号绑定邮箱；换绑需要验证旧邮箱，不在本轮范围。
+app.post('/api/brand/account/email/start', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
+  await forwardBrandAuth(res, '/account/email/start', req.body || {}, req.auth.token, 'POST', getIp(req));
+}));
+
+app.post('/api/brand/account/email/confirm', requireAuth, wrap(async (req, res) => {
+  if (req.auth.via !== 'external') return fail(res, 400, '仅品牌账号支持此操作');
+  await forwardBrandAuth(res, '/account/email/confirm', req.body || {}, req.auth.token, 'POST', getIp(req));
+}));
+
 /* ================================================================
    注册
    ================================================================ */
