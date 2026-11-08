@@ -29,40 +29,9 @@
 
     <!-- 右：表单 -->
     <div class="gate-form">
-      <!-- 第一步：用户名 + 密码 -->
-      <div id="step1">
-        <input type="text" class="gate-input" id="user" placeholder="用户名" autocomplete="username"
-               autocapitalize="none" autocorrect="off" spellcheck="false">
-        <input type="password" class="gate-input" id="pwd" placeholder="密码" autocomplete="current-password">
-        <button class="gate-btn" id="pwdBtn"><span class="lbl">登录</span></button>
-        <div class="gate-foot" id="footLogin">还没有账号？<a id="goSignup">注册</a></div>
-        <div class="gate-foot"><a id="goEmail">使用邮箱验证码登录 / 注册</a></div>
-      </div>
-
-      <!-- 第二步：动态码 -->
-      <div id="step2" style="display:none">
-        <h2>输入动态码</h2>
-        <input type="text" class="gate-input code" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" spellcheck="false">
-        <div class="period">
-          <div class="period-bar"><div class="period-fill" id="periodFill"></div></div>
-          <div class="period-txt" id="periodTxt">—</div>
-        </div>
-        <button class="gate-btn" id="codeBtn"><span class="lbl">进入</span></button>
-        <span class="gate-back" id="back">返回上一步</span>
-      </div>
-
-      <!-- 第三步：注册 -->
-      <div id="step3" style="display:none">
-        <h2>创建账号</h2>
-        <input type="text" class="gate-input" id="suUser" placeholder="用户名" autocomplete="username"
-               autocapitalize="none" autocorrect="off" spellcheck="false">
-        <input type="password" class="gate-input" id="suPwd" placeholder="密码" autocomplete="new-password">
-        <input type="password" class="gate-input" id="suPwd2" placeholder="再输一遍密码" autocomplete="new-password">
-        <button class="gate-btn" id="suBtn"><span class="lbl">创建账号</span></button>
-        <div class="gate-foot" id="footSignup">已经有账号了？<a id="goLogin">登录</a></div>
-      </div>
-
-      <div id="step4" style="display:none">
+      <!-- 云盘不再有自己的本地账号：唯一身份是品牌账号。
+           两种登录方式（邮箱验证码 / 账号密码）走的是同一个品牌身份。 -->
+      <div id="step4">
         <h2>邮箱验证码</h2>
         <input type="email" class="gate-input" id="email" placeholder="邮箱地址" autocomplete="email" spellcheck="false">
         <button class="gate-btn" id="emailSendBtn"><span class="lbl">发送验证码</span></button>
@@ -79,7 +48,6 @@
           <div class="gate-foot"><a id="brandPwdMode">还没有品牌账号？注册</a></div>
           <div class="gate-foot"><a id="brandPwdBack">返回邮箱验证码登录</a></div>
         </div>
-        <span class="gate-back" id="emailBack">返回云盘本地账号登录</span>
       </div>
 
       <div class="gate-err" id="gateErr"></div>
@@ -370,9 +338,6 @@ function lockGate(msg) {
   // 会话失效后又登录回来，要允许 boot() 重新拉一次数据
   booted = false;
   S.flat = []; S.children = []; S.sel.clear(); S.hits = null; S.parent = null;
-  $('pwd').value = '';
-  $('code').value = '';
-  $('user').value = lastUser();
   /* 上传面板是上一个会话的残留：不清掉，换人登录后还会看到
      "传输完成"挂在角落。进行中的任务随令牌一并作废。 */
   S.uploads.forEach(u => { u.pauseFlag = true; if (u._xhr) { try { u._xhr.abort(); } catch (_) {} } });
@@ -386,9 +351,8 @@ function lockGate(msg) {
   renderUploads();
   S.pending = [];
   renderRecovery();
-  gotoStep(1);
+  gotoStep();
   if (msg) gateErr(msg);
-  setTimeout(() => ($('user').value ? $('pwd') : $('user')).focus(), 80);
 }
 
 /* 记住上次登录用的用户名，下次进来自动填上。
@@ -3028,172 +2992,38 @@ $('btnTheme').addEventListener('click', () => {
    登录
    ================================================================ */
 const gateErrEl = $('gateErr');
-let challenge = '';
+/* 登录页只剩品牌账号一条路：sessionStorage 的票由 tryRestore 换回，不需要临时挑战码 */
 let periodTimer = null;
-let challengeLeft = 0;
 
 function gateErr(msg) {
   gateErrEl.textContent = msg;
   gateErrEl.classList.add('on');
 }
 
-function gotoStep(n) {
+/**
+ * 登录页现在只有一种身份：品牌账号。
+ * 参数保留是为了不动调用点（会话失效、绑定后重登等都调它）。
+ */
+function gotoStep() {
   clearInterval(periodTimer);
-  $('step1').style.display = n === 1 ? 'block' : 'none';
-  $('step2').style.display = n === 2 ? 'block' : 'none';
-  $('step3').style.display = n === 3 ? 'block' : 'none';
-  $('step4').style.display = n === 4 ? 'block' : 'none';
+  $('step4').style.display = 'block';
   $('gateErr').classList.remove('on');
-  if (n === 1) {
-    /* 品牌名归 init() 按 S.meta.brand 填，这里不再插手 ——
-       原来这里写死过 'sunlight'，会把真实品牌名覆盖掉 */
-    setTimeout(() => ($('user').value ? $('pwd') : $('user')).focus(), 60);
-  } else if (n === 3) {
-    setTimeout(() => $('suUser').focus(), 60);
-  } else if (n === 4) {
-    $('emailSendBtn').style.display = '';
-    $('emailCodeWrap').style.display = 'none';
-    $('brandPwdEntry').style.display = '';
-    $('brandPwdWrap').style.display = 'none';
-    $('emailBack').style.display = '';
-    $('email').style.display = '';
-    setTimeout(() => $('email').focus(), 60);
-  } else {
-    $('code').value = '';
-    setTimeout(() => $('code').focus(), 60);
-    challengeLeft = S.meta.challengeTtl || 120;
-    tickPeriod();
-    periodTimer = setInterval(tickPeriod, 500);
-  }
-}
-
-/* 动态码每 30 秒换一次，把剩余时间画出来 */
-function tickPeriod() {
-  const period = S.meta.period || 30;
-  const left = period - (Math.floor(Date.now() / 1000) % period);
-  const pct = left / period * 100;
-  $('periodFill').style.width = pct + '%';
-  challengeLeft -= 0.5;
-  if (challengeLeft <= 0) {
-    clearInterval(periodTimer);
-    gotoStep(1);
-    return gateErr('验证超时，请重新输入密码');
-  }
-  $('periodTxt').textContent = `本组还剩 ${left} 秒 · 本次验证 ${Math.max(0, Math.ceil(challengeLeft))} 秒后失效`;
+  $('emailSendBtn').style.display = '';
+  $('emailCodeWrap').style.display = 'none';
+  $('brandPwdEntry').style.display = '';
+  $('brandPwdWrap').style.display = 'none';
+  $('email').style.display = '';
+  if (lastUser().includes('@')) $('email').value = lastUser();
+  setTimeout(() => $('email').focus(), 60);
 }
 
 function unlock() {
   $('gate').classList.add('off');
   $('app').classList.add('on');
-  $('user').value = '';
-  $('pwd').value = '';
-  $('suUser').value = '';
-  $('suPwd').value = '';
-  $('suPwd2').value = '';
-  $('code').value = '';
+  $('email').value = '';
+  $('emailCode').value = '';
   clearInterval(periodTimer);
   gateErrEl.classList.remove('on');
-}
-
-async function submitPwd() {
-  const u = $('user').value.trim();
-  const v = $('pwd').value;
-  if (!u) return gateErr('请输入用户名');
-  if (!v) return gateErr('请输入密码');
-  const btn = $('pwdBtn');
-  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
-  gateErrEl.classList.remove('on');
-
-  try {
-    const { status, data } = await authPost('/api/auth', { username: u, password: v });
-
-    if (status === 200 && data.ok && data.needTotp) {
-      challenge = data.challenge;
-      if (data.period) S.meta.period = data.period;
-      if (data.ttl) S.meta.challengeTtl = data.ttl;
-      gotoStep(2);
-      return;
-    }
-    if (status === 200 && data.ok && data.token) {
-      S.token = data.token;
-      saveToken(data.token);
-      saveLastUser(u);
-      unlock();
-      await boot();
-      returnToNext();   // 从分享页来的就跳回去，没有 next 时是空操作
-      return;
-    }
-    if (status === 429) return gateErr(data.error || '尝试过于频繁，请稍后再试');
-    if (status === 401) return gateErr(data.error || '用户名或密码不正确');
-    gateErr(data.error || ('服务异常（' + status + '）'));
-  } catch (e) {
-    if (!e.handled) gateErr('无法连接服务器：' + e.message);
-  } finally {
-    btn.disabled = false; btn.innerHTML = '<span class="lbl">登录</span>';
-  }
-}
-
-/** 注册。成功后服务端直接给票，不用再跑一趟登录页 */
-async function submitSignup() {
-  const u = $('suUser').value.trim();
-  const p = $('suPwd').value;
-  const p2 = $('suPwd2').value;
-
-  if (!u) return gateErr('请输入用户名');
-  if (p.length < (S.meta.passwordMin || 8)) return gateErr(`密码至少 ${S.meta.passwordMin || 8} 位`);
-  if (p !== p2) return gateErr('两次输入的密码不一致');
-
-  const btn = $('suBtn');
-  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
-  gateErrEl.classList.remove('on');
-
-  try {
-    const { status, data } = await authPost('/api/signup', { username: u, password: p });
-    if (status === 200 && data.ok && data.token) {
-      S.token = data.token;
-      saveToken(data.token);
-      saveLastUser(data.user && data.user.username || u);
-      unlock();
-      await boot();
-      toast('账号已创建');
-      returnToNext();
-      return;
-    }
-    if (status === 429) return gateErr(data.error || '尝试过于频繁，请稍后再试');
-    gateErr(data.error || ('服务异常（' + status + '）'));
-  } catch (e) {
-    if (!e.handled) gateErr('无法连接服务器：' + e.message);
-  } finally {
-    btn.disabled = false; btn.innerHTML = '<span class="lbl">创建账号</span>';
-  }
-}
-
-async function submitCode() {
-  const v = $('code').value.trim();
-  if (v.length < 6) return gateErr('请输入 6 位动态码');
-  const btn = $('codeBtn');
-  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
-  gateErrEl.classList.remove('on');
-
-  try {
-    const { status, data } = await authPost('/api/auth/2fa', { challenge, code: v });
-    if (status === 200 && data.ok && data.token) {
-      S.token = data.token;
-      saveToken(data.token);
-      unlock();
-      await boot();
-      returnToNext();   // 从分享页来的就跳回去，没有 next 时是空操作
-      return;
-    }
-    if (status === 429) return gateErr(data.error || '尝试过于频繁，请稍后再试');
-    if (status === 401) return gateErr(data.error || '动态码不正确');
-    gateErr(data.error || ('服务异常（' + status + '）'));
-  } catch (e) {
-    if (!e.handled) gateErr('无法连接服务器：' + e.message);
-  } finally {
-    btn.disabled = false; btn.innerHTML = '<span class="lbl">进入</span>';
-    $('code').select();
-  }
 }
 
 async function submitEmailStart() {
@@ -3254,7 +3084,6 @@ function showBrandPassword(register) {
   $('emailSendBtn').style.display = 'none';
   $('emailCodeWrap').style.display = 'none';
   $('brandPwdEntry').style.display = 'none';
-  $('emailBack').style.display = 'none';
   $('brandPwdWrap').style.display = 'block';
   $('brandPwdBtn').innerHTML = `<span class="lbl">${brandPwdRegisterMode ? '注册品牌账号' : '登录'}</span>`;
   $('brandPwdMode').textContent = brandPwdRegisterMode ? '已有品牌账号？登录' : '还没有品牌账号？注册';
@@ -3344,23 +3173,6 @@ function returnToNext() {
   if (n) location.replace(n);
 }
 
-$('pwdBtn').addEventListener('click', submitPwd);
-$('user').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('pwd').focus(); } });
-$('pwd').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitPwd(); } });
-
-$('suBtn').addEventListener('click', submitSignup);
-$('suUser').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('suPwd').focus(); } });
-$('suPwd').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('suPwd2').focus(); } });
-$('suPwd2').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitSignup(); } });
-
-$('goSignup').addEventListener('click', () => { challenge = ''; gotoStep(3); });
-$('goLogin').addEventListener('click', () => { challenge = ''; gotoStep(1); });
-$('goEmail').addEventListener('click', () => {
-  const previous = lastUser();
-  if (previous.includes('@')) $('email').value = previous;
-  gotoStep(4);
-});
-$('emailBack').addEventListener('click', () => gotoStep(1));
 $('emailSendBtn').addEventListener('click', submitEmailStart);
 $('emailLoginBtn').addEventListener('click', submitEmailLogin);
 $('email').addEventListener('keydown', e => {
@@ -3373,18 +3185,9 @@ $('email').addEventListener('keydown', e => {
 $('emailCode').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitEmailLogin(); } });
 $('goBrandPwd').addEventListener('click', () => showBrandPassword(false));
 $('brandPwdMode').addEventListener('click', () => showBrandPassword(!brandPwdRegisterMode));
-$('brandPwdBack').addEventListener('click', () => gotoStep(4));
+$('brandPwdBack').addEventListener('click', () => gotoStep());
 $('brandPwdBtn').addEventListener('click', submitBrandPassword);
 $('brandPwd').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitBrandPassword(); } });
-
-$('codeBtn').addEventListener('click', submitCode);
-$('code').addEventListener('input', e => {
-  e.target.value = e.target.value.replace(/\D/g, '');
-  // 6 位填满就自动提交，少按一次回车
-  if (e.target.value.length === 6) submitCode();
-});
-$('code').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitCode(); } });
-$('back').addEventListener('click', () => { challenge = ''; gotoStep(1); });
 
 /* 能不能直接进，不用重新登录。
    两条来源，都要试：
@@ -3564,6 +3367,8 @@ function openAccountMenu(btn) {
     { k: 'pwd', icon: I.key, label: '修改密码' },
     /* 品牌账号可以后补邮箱；云盘本地账号没有品牌身份，不出现这一项 */
     ...(a.via === 'external' ? [{ k: 'email', icon: I.mail, label: '绑定邮箱', tail: a.email ? '已绑定' : '未绑定' }] : []),
+    /* 以前用本地账号的人：登录页已经去掉本地入口，这里把旧账号接过来 */
+    ...(a.canBindLegacy ? [{ k: 'bindlegacy', icon: I.archive, label: '绑定原有云盘账号' }] : []),
     { k: '2fa', icon: I.shield, label: '两步验证', tail: a.totpEnabled ? '已开启' : '未开启' },
     /* 我的存储：所有人可绑自己的 Bucket（Mode B） */
     { k: 'mystorage', icon: I.archive, label: '我的存储' },
@@ -3613,6 +3418,7 @@ function openAccountMenu(btn) {
     if (k === 'profile') openAccount();
     else if (k === 'pwd') openChangePassword();
     else if (k === 'email') openBindEmail();
+    else if (k === 'bindlegacy') openBindLegacy();
     else if (k === '2fa') openTwoFactor();
     else if (k === 'mystorage') openMyStorage();
     else if (k === 'oss') openOssConfig();
@@ -3744,6 +3550,57 @@ function openBindEmail() {
   mailInput.addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
   $('beCode').addEventListener('keydown', e => { if (e.key === 'Enter') confirm(); });
   mailInput.focus();
+}
+
+/**
+ * 把「以前的云盘本地账号」接到当前品牌账号上。
+ * 登录页已经没有本地入口，这是存量用户唯一的数据迁移通道：
+ * 验证旧账号密码 → 合并（文件/配额/角色跟随）→ 用品牌账号重新登录。
+ */
+function openBindLegacy() {
+  openSheet(`
+    <h3>绑定原有云盘账号</h3>
+    <p class="hint">以前用用户名 + 密码登录过这个云盘？把旧账号接过来，原有文件和配额都会跟过来。</p>
+    <p class="hint">绑定后只保留品牌账号一种登录方式，旧密码不再需要。</p>
+    <div class="field">
+      <label for="blUser">原云盘账号（用户名）</label>
+      <input class="input" id="blUser" autocomplete="username" spellcheck="false" autocapitalize="none">
+    </div>
+    <div class="field">
+      <label for="blPwd">原云盘密码</label>
+      <input class="input" id="blPwd" type="password" autocomplete="current-password">
+    </div>
+    <div class="hint">只有当前品牌账号在云盘里还没有文件时才能直接合并。</div>
+    <div class="sheet-act">
+      <button class="btn-ghost" data-x="cancel">取消</button>
+      <button class="btn" id="blOk"><span class="lbl">绑定并重新登录</span></button>
+    </div>
+  `);
+
+  const submit = async () => {
+    const username = $('blUser').value.trim();
+    const password = $('blPwd').value;
+    if (!username) return toast('请输入原云盘账号', true);
+    if (!password) return toast('请输入原云盘密码', true);
+    const btn = $('blOk');
+    btn.disabled = true; btn.innerHTML = '<span class="spin"></span>';
+    try {
+      await api('/api/account/bind-external', {
+        method: 'POST',
+        body: JSON.stringify({ username, password })
+      });
+      closeSheet();
+      /* 影子账号已被回收，当前这张票指向的账号不存在了：直接回登录页 */
+      lockGate('云盘账号已合并，请用品牌账号重新登录');
+    } catch (e) {
+      toast(e.message || '绑定失败', true);
+      btn.disabled = false; btn.innerHTML = '<span class="lbl">绑定并重新登录</span>';
+    }
+  };
+
+  $('blOk').addEventListener('click', submit);
+  $('blPwd').addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  $('blUser').focus();
 }
 
 function doLogout() {
@@ -4702,16 +4559,10 @@ async function boot() {
     $('gateTitle').textContent = 'Sunlight\u2009云盘';
   }
 
-  /* 关掉注册的部署里不该出现"注册"这个入口 ——
-     让人点进去填完一整张表才被告知不开放，是最没必要的一种失望。 */
-  if (S.meta.registrationOpen === false) $('footLogin').style.display = 'none';
-
-  $('user').value = lastUser();
-
   const restored = await tryRestore();
   if (!restored) {
     $('gate').classList.remove('off');
-    gotoStep(1);
+    gotoStep();
   }
   /* 进了主界面才把"上次没传完"摆出来。放在这里是因为登录前渲染没意义，
      而且换个人登录时不该看到上一个人的文件名。 */

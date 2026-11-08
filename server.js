@@ -687,6 +687,8 @@ app.get('/api/account', requireAuth, (req, res) => {
       via: req.auth.via || 'local',
       /* 品牌账号绑定的邮箱；以云盘侧记录为准，JWT 声明只在签发时有值 */
       email: req.auth.user.brandEmail || '',
+      /* 还没绑定过旧云盘账号的品牌影子：给个入口把旧文件接过来 */
+      canBindLegacy: (req.auth.via === 'external') && req.auth.user.shadow !== false,
       totpPending: pendingTotp(req.auth.user),
       /* 个人视角的上传可用性：绑了自己的桶，平台没配也能传 */
       uploadReady: !!ossconfig.activeFor(req.auth.userId)
