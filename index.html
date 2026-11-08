@@ -2053,6 +2053,9 @@ async function directMultipartUpload(job) {
   /* 失败原因要留住：全是"浏览器拿不到结果"（连不上 / 拿不到 ETag）= 跨域没配好，
      这种情况可以整份退回服务器中转；有 HTTP 状态码则是桶侧拒绝，回退也救不了。 */
   let corsFails = 0, httpFails = 0, lastStatus = 0;
+  /* 连续两次"浏览器拿不到结果"且一片都没成 —— 已经可以判定这条直传链路不通，
+     后面不用再逐个分片重试三轮，直接收摊交给中转 */
+  let directDead = false;
 
   /* 重试前换一张新签名：分片 URL 只有 15 分钟，慢链路上一批 100 片可能跑不完 */
   const signOne = async n => {
@@ -2068,6 +2071,7 @@ async function directMultipartUpload(job) {
   };
 
   const putPart = async (n, url) => {
+    if (directDead) return null;
     const blob = job.file.slice((n - 1) * partSize, Math.min(n * partSize, total));
     for (let attempt = 0; attempt < 3; attempt++) {
       if (job.pauseFlag) return null;
@@ -2095,8 +2099,10 @@ async function directMultipartUpload(job) {
       });
       if (out.etag) return out.etag;
       if (job.pauseFlag) return null;
-      if (out.net || out.noEtag) corsFails++;
-      else { httpFails++; lastStatus = out.status || 0; }
+      if (out.net || out.noEtag) {
+        corsFails++;
+        if (done.size === 0 && corsFails >= 2) directDead = true;
+      } else { httpFails++; lastStatus = out.status || 0; }
       await new Promise(r => setTimeout(r, 600 * (attempt + 1)));
     }
     return null;
