@@ -196,6 +196,62 @@ console.log('\n== 5. 用户名提取 ==');
 }
 
 /* ================================================================
+   5.5 令牌请求的体格式
+   ----------------------------------------------------------------
+   RFC 6749 要求表单，但这个中台收 JSON（表单会回 malformed JSON body）。
+   线上第一次接的时候就撞在这上面：登录回调直接报错。
+   所以这里把「JSON 优先、被拒则退回表单」的行为钉死。
+   ================================================================ */
+console.log('\n== 5.5 /oauth/token 请求体格式 ==');
+{
+  const realFetch = global.fetch;
+  const mkFetch = ({ acceptJson, acceptForm }) => {
+    const calls = [];
+    const fn = async (url, opts) => {
+      const ct = String((opts && opts.headers && opts.headers['Content-Type']) || '');
+      calls.push(ct);
+      const isJson = ct.includes('json');
+      const isForm = ct.includes('form');
+      const accepted = (isJson && acceptJson) || (isForm && acceptForm);
+      if (!accepted) {
+        return new Response(JSON.stringify({
+          error: 'invalid_request', error_description: 'malformed JSON body'
+        }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        id_token: 'stub', access_token: 'stub', refresh_token: 'stub'
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    fn.calls = calls;
+    return fn;
+  };
+
+  /* a) 中台收 JSON —— 正常的这一次，只发一次 */
+  global.fetch = mkFetch({ acceptJson: true, acceptForm: false });
+  const a = await oidc.exchangeCode(CFG_OIDC, { code: 'c', verifier: 'v' });
+  ck('收 JSON 的中台：换到令牌', a.id_token, 'stub');
+  ck('只发一次请求', global.fetch.calls.length, 1);
+  ckTrue('用的是 JSON', /json/.test(global.fetch.calls[0]), global.fetch.calls[0]);
+
+  /* b) 假设中台改回 RFC 表单 —— 应当自动退回表单并成功 */
+  global.fetch = mkFetch({ acceptJson: false, acceptForm: true });
+  const b = await oidc.exchangeCode(CFG_OIDC, { code: 'c', verifier: 'v' });
+  ck('收表单的中台：仍能换到令牌', b.id_token, 'stub');
+  ck('先 JSON 再表单，共两次', global.fetch.calls.length, 2);
+  ckTrue('第二次是表单', /form/.test(global.fetch.calls[1]), global.fetch.calls[1]);
+
+  /* c) 两种都不收 —— 报错，但错误信息来自中台，不是本地瞎编 */
+  global.fetch = mkFetch({ acceptJson: false, acceptForm: false });
+  let err = null;
+  try { await oidc.exchangeCode(CFG_OIDC, { code: 'c', verifier: 'v' }); }
+  catch (e) { err = e; }
+  ckTrue('两种格式都被拒时报错', !!err);
+  ck('错误码来自中台的 error 字段', err && err.code, 'invalid_request');
+
+  global.fetch = realFetch;
+}
+
+/* ================================================================
    6. 路由：登录跳转与回调防护
    ================================================================ */
 console.log('\n== 6. /auth/login 与 /auth/callback ==');
@@ -225,13 +281,21 @@ console.log('\n== 6. /auth/login 与 /auth/callback ==');
   ckTrue('带上 nonce', !!loc.searchParams.get('nonce'));
   ck('PKCE 用 S256', loc.searchParams.get('code_challenge_method'), 'S256');
 
-  /* 伪造 state */
+  /* 回调出错时**不能**把 JSON 甩给用户 —— 那是顶层导航，看到 JSON 会以为站点坏了。
+     约定：302 回登录页并带 login_error 代号，详细原因只进服务端日志。 */
   const bad = await get('/auth/callback?code=abc&state=not-a-real-state');
-  ck('伪造 state 被拒', bad.status, 400);
+  ck('伪造 state 跳到登录页', bad.status, 302);
+  ckTrue('带 login_error=expired', /login_error=expired/.test(bad.loc), bad.loc);
+  ckTrue('不返回 JSON 正文', !/^\s*\{/.test(bad.body || ''), (bad.body || '').slice(0, 60));
 
-  /* 中台回错误时不能当成登录成功 */
-  const err = await get('/auth/callback?error=access_denied&state=whatever');
-  ck('中台 error 参数被拒', err.status, 401);
+  /* 中台回 access_denied = 用户自己取消，给温和提示，不当异常 */
+  const denied = await get('/auth/callback?error=access_denied&state=whatever');
+  ck('用户取消也跳回登录页', denied.status, 302);
+  ckTrue('带 login_error=denied', /login_error=denied/.test(denied.loc), denied.loc);
+
+  /* 其他中台错误归为 failed */
+  const other = await get('/auth/callback?error=server_error&state=whatever');
+  ckTrue('其他错误 → login_error=failed', /login_error=failed/.test(other.loc), other.loc);
 
   /* 未注册的 next 不能被当作跳转目标 */
   const evil = await get('/auth/login?next=//evil.com');

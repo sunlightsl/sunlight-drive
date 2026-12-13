@@ -745,29 +745,40 @@ app.get('/auth/login', (req, res) => {
   res.redirect(302, oidc.authorizeUrl(oidcCfg(), { state, nonce, challenge }));
 });
 
+/**
+ * 回调失败时**不能**把 JSON 甩在浏览器上 —— 这一步是顶层导航，
+ * 用户看到 `{"ok":false,...}` 只会以为站点坏了。
+ * 统一跳回登录页，用 login_error 传一个短代号，文案在前端映射；
+ * 详细原因只写服务端日志（日志里没有凭据，只有错误码与描述）。
+ */
+function loginFail(res, code, detail) {
+  if (detail) console.warn(`[oidc] ${code}: ${detail}`);
+  return res.redirect(302, '/?login_error=' + encodeURIComponent(code));
+}
+
 app.get('/auth/callback', wrap(async (req, res) => {
-  if (!oidcReady()) return fail(res, 503, '网页端品牌登录未配置');
+  if (!oidcReady()) return loginFail(res, 'unconfigured');
 
   const { code, state, error, error_description: errDesc } = req.query || {};
   if (error) {
-    console.warn(`[oidc] 中台返回错误: ${error} ${errDesc || ''} ip=${getIp(req)}`);
-    return fail(res, 401, '品牌账号登录未完成：' + (errDesc || error));
+    /* access_denied 是用户在中台点了取消，不算异常，给个温和的提示 */
+    return loginFail(res, error === 'access_denied' ? 'denied' : 'failed',
+      `中台返回 ${error} ${errDesc || ''} ip=${getIp(req)}`);
   }
 
   const entry = pendingOidc.get(String(state || ''));
   pendingOidc.delete(String(state || ''));
   if (!entry || entry.expires <= Date.now()) {
-    return fail(res, 400, '登录请求已过期，请重新登录');
+    return loginFail(res, 'expired', `state 无效或已过期 ip=${getIp(req)}`);
   }
-  if (!code) return fail(res, 400, '回调里没有授权码');
+  if (!code) return loginFail(res, 'failed', '回调里没有授权码');
 
   let tokens, claims;
   try {
     tokens = await oidc.exchangeCode(oidcCfg(), { code, verifier: entry.verifier });
     claims = await oidc.verifyIdToken(oidcCfg(), tokens.id_token, { nonce: entry.nonce });
   } catch (e) {
-    console.warn(`[oidc] 换取/校验失败: ${e.code || ''} ${e.message} ip=${getIp(req)}`);
-    return fail(res, 401, '品牌账号校验失败：' + e.message);
+    return loginFail(res, 'failed', `${e.code || ''} ${e.message} ip=${getIp(req)}`);
   }
 
   const username = oidc.usernameFromClaims(claims);

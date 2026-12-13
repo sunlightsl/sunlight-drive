@@ -4644,6 +4644,21 @@ async function boot() {
   if (!restored) {
     $('gate').classList.remove('off');
     gotoStep();
+
+    /* 品牌登录失败时服务端会跳回 /?login_error=xxx。
+       这里把它翻成人话，然后把参数从地址栏抹掉 ——
+       留着的话刷新一次又弹一遍，而且日志里会多出一条带错误码的访问。 */
+    const le = new URLSearchParams(location.search).get('login_error');
+    if (le) {
+      const MSG = {
+        denied: '已取消登录',
+        expired: '登录请求已过期，请重新登录',
+        unconfigured: '本站还没有配置品牌账号登录',
+        failed: '品牌账号登录没能完成，请重试'
+      };
+      gateErr(MSG[le] || MSG.failed);
+      history.replaceState(null, '', location.pathname);
+    }
   }
   /* 进了主界面才把"上次没传完"摆出来。放在这里是因为登录前渲染没意义，
      而且换个人登录时不该看到上一个人的文件名。 */
