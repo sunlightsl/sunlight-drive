@@ -178,6 +178,74 @@ section('主密钥');
   oc._resetForTest();
 }
 
+/* ================================================================
+   6. 自定义域名的下载链接
+   ----------------------------------------------------------------
+   阿里云不允许通过默认域名 `*.aliyuncs.com` 对外分发 APK 等安装包
+   （ApkDownloadForbidden / EC 0048-00000200）。唯一出路是给桶绑
+   自定义域名，让下载链接落在那个域名上。
+
+   这里钉住三件事：
+     · 没配域名 → 链接仍是默认域名（行为不变）
+     · 配了域名 → 链接用域名，且**不能**再拼 bucket 前缀
+     · 域名写成 https:// 或带尾随斜杠，也要能正确归一
+
+   纯字符串断言，不发网络请求。
+   ================================================================ */
+section('自定义域名的下载链接');
+{
+  const cfgBase = {
+    keyId: 'FAKEKEYID0001', keySecret: 'k'.repeat(24) + '1',
+    bucket: 'demo-bucket', region: 'oss-cn-beijing', prefix: 'drive',
+    endpoint: '', versioning: false, sseKms: false
+  };
+  const hostOf = cfg => {
+    const dl = oc.downloadClientForCfg(cfg);
+    const client = dl || oc.clientForCfg(cfg);
+    return client.signatureUrl('drive/a/app.apk', { expires: 300 }).split('?')[0];
+  };
+
+  ck('未配域名 → downloadClientForCfg 返回 null',
+    oc.downloadClientForCfg(cfgBase), null);
+  ck('未配域名 → 仍走默认域名',
+    hostOf(cfgBase),
+    'https://demo-bucket.oss-cn-beijing.aliyuncs.com/drive/a/app.apk');
+
+  const withDomain = Object.assign({}, cfgBase, { domain: 'drive.example.com' });
+  ck('配了域名 → 链接落在该域名上',
+    hostOf(withDomain),
+    'https://drive.example.com/drive/a/app.apk');
+  ck('配了域名 → 不再出现 aliyuncs.com',
+    /aliyuncs\.com/.test(hostOf(withDomain)), false);
+  ck('配了域名 → 不拼 bucket 前缀',
+    /demo-bucket/.test(hostOf(withDomain)), false);
+
+  /* 用户从控制台复制粘贴过来的常带协议与尾斜杠 */
+  ck('域名带 https:// → 归一后仍正确',
+    hostOf(Object.assign({}, cfgBase, { domain: 'https://drive.example.com' })),
+    'https://drive.example.com/drive/a/app.apk');
+  ck('域名带尾随斜杠 → 归一后仍正确',
+    hostOf(Object.assign({}, cfgBase, { domain: 'drive.example.com/' })),
+    'https://drive.example.com/drive/a/app.apk');
+
+  /* 签名参数该有的还得有，别为了换 Host 把签名弄丢 */
+  const url = oc.downloadClientForCfg(withDomain)
+    .signatureUrl('drive/a/app.apk', { expires: 300 });
+  ck('链接仍带 OSSAccessKeyId', /OSSAccessKeyId=/.test(url), true);
+  ck('链接仍带 Signature', /Signature=/.test(url), true);
+  ck('链接仍带 Expires', /Expires=/.test(url), true);
+
+  /* 上面测的是底层函数。真正被 server.js 调用的是 signDownloadUrlFor，
+     必须单独走一遍 —— 否则"绕过域名"这种改动测不出来。 */
+  oc.setEntry('u-domain-probe', withDomain);
+  const viaApi = oc.signDownloadUrlFor('u-domain-probe', 'drive/a/app.apk', { expires: 300 });
+  ck('signDownloadUrlFor → 落在域名上',
+    viaApi.split('?')[0], 'https://drive.example.com/drive/a/app.apk');
+  ck('signDownloadUrlFor → 不带 aliyuncs.com',
+    /aliyuncs\.com/.test(viaApi), false);
+  oc.deleteEntry('u-domain-probe');
+}
+
 console.log(`\n${pass} 通过, ${fail} 失败`);
 if (fail) {
   failures.forEach(f => console.log('  - ' + f));

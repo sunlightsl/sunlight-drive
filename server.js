@@ -320,12 +320,20 @@ function makeOssKeyFor(cfg, fileName, username, platform) {
 function signFor(node, disposition) {
   const key = node.ossKey;
   const mode = disposition === 'inline' ? 'inline' : 'attachment';
-  return ossconfig.getClientFor(node.owner).signatureUrl(key, {
+  const opts = {
     expires: CFG.signTtl,
     response: {
       'content-disposition': `${mode}; filename*=UTF-8''${encodeURIComponent(node.name)}`
     }
-  });
+  };
+  /* 桶绑了自定义域名时改从那个域名签：阿里云不允许通过默认域名
+     `*.aliyuncs.com` 对外分发 APK 等安装包（ApkDownloadForbidden）。
+     没绑则维持原路径 —— 这条同时是各测试替换客户端的接入口。 */
+  const active = ossconfig.activeFor(node.owner);
+  if (active && active.cfg && active.cfg.domain) {
+    return ossconfig.signDownloadUrlFor(node.owner, key, opts);
+  }
+  return ossconfig.getClientFor(node.owner).signatureUrl(key, opts);
 }
 
 /** 预览用的签名。不能预览的类型一律拒绝 —— 不要在路由里散落判断 */

@@ -293,6 +293,24 @@ Bucket → 数据安全 → 跨域设置：
 
 两种方式同时存在时，**页面配置优先**。
 
+### 5. 自定义域名（要分发 APK 时必须做）
+
+阿里云不允许通过默认域名 `*.aliyuncs.com` 对外分发 APK 等安装包，
+命中会返回 `ApkDownloadForbidden`（EC `0048-00000200`）——
+**跟签名对不对无关**，签名完全正确也照样拦。
+
+要发这类文件，给桶绑一个自己的域名：
+
+1. OSS 控制台 → 该 Bucket → **域名管理 → 绑定自定义域名**（如 `drive.example.com`）
+2. 加 DNS 记录：`drive.example.com  CNAME  <bucket>.oss-<region>.aliyuncs.com`
+3. 域名需已完成 ICP 备案；HTTPS 证书在 OSS 侧上传（走 CDN 则用 CDN 的证书）
+4. 回到「头像菜单 → 配置 → 自定义域名」填 `drive.example.com`
+
+填了之后**下载与预览链接都会落在该域名上**；上传仍走默认 endpoint
+（自定义域名后面可能挂 CDN，直传和分片 PUT 走 CDN 不一定成立）。
+
+> 没填这一项时，私钥签名、下载、预览一切照常 —— 只是这类安装包会被拦。
+
 ---
 
 ## 首次启动：谁会成为站长
