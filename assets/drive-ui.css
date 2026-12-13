@@ -171,8 +171,15 @@
     margin-top:18px;padding-top:16px;text-align:center;font-size:12.5px;color:var(--text-faint);
     border-top:1px solid color-mix(in srgb,var(--border) 70%,transparent);
   }
-  .gate-foot a{color:var(--accent);cursor:pointer;font-weight:500;margin-left:3px}
+  .gate-foot a{color:var(--accent);cursor:pointer;font-weight:500;margin-left:3px;text-decoration:none}
   .gate-foot a:hover{text-decoration:underline}
+  /* OIDC 登录是 <a> 跳转而不是表单提交：沿用 .gate-btn 的外观，
+     只需去掉链接默认的下划线；键盘聚焦时给个和站内一致的软光环，
+     不要浏览器默认那个黑框 */
+  a.gate-btn{text-decoration:none}
+  a.gate-btn:focus{outline:none}
+  a.gate-btn:focus-visible{outline:none;box-shadow:0 0 0 3px var(--accent-soft)}
+  .gate-note{margin:0 0 2px;font-size:12.5px;line-height:1.6;color:var(--text-faint)}
   /* 注册表单比登录多一个输入框，卡片高度会跳一下。
      压住最小高度，切回来的时候不要缩。 */
   .gate-form{min-height:270px}

@@ -27,11 +27,20 @@
       <p class="gs-slogan">文件放在自己手里</p>
     </aside>
 
-    <!-- 右：表单 -->
+    <!-- 右：登录入口
+         默认只有「使用品牌账号登录」：跳品牌登录页，密码与验证码都在那边，
+         本服务全程不经手。IMode = 'legacy' 时才回退到旧的内嵌表单。 -->
     <div class="gate-form">
-      <!-- 云盘不再有自己的本地账号：唯一身份是品牌账号。
-           两种登录方式（邮箱验证码 / 账号密码）走的是同一个品牌身份。 -->
-      <div id="step4">
+      <!-- OIDC：一个按钮，没有输入框 -->
+      <div id="stepOidc" style="display:none">
+        <h2>登录</h2>
+        <p class="gate-note">使用品牌账号登录，本站不保存你的密码。</p>
+        <a class="gate-btn" id="oidcLoginBtn" href="/auth/login"><span class="lbl">使用品牌账号登录</span></a>
+        <div class="gate-foot"><a id="oidcRegisterLink" href="https://id.walksunlight.com/login" target="_blank" rel="noreferrer">还没有品牌账号？前往注册</a></div>
+      </div>
+
+      <!-- 旧流程：仅当服务端没有配置 OIDC 时出现 -->
+      <div id="step4" style="display:none">
         <h2>邮箱验证码</h2>
         <input type="email" class="gate-input" id="email" placeholder="邮箱地址" autocomplete="email" spellcheck="false">
         <button class="gate-btn" id="emailSendBtn"><span class="lbl">发送验证码</span></button>
@@ -3051,13 +3060,31 @@ function gateErr(msg) {
 }
 
 /**
- * 登录页现在只有一种身份：品牌账号。
+ * 登录页只有一种身份：品牌账号。
+ *
+ * 服务端配了 OIDC 时，这里只显示一个按钮 —— 点它跳品牌登录页，
+ * 密码和验证码都在那边，本页面不收集任何凭据。
+ * 没配 OIDC（旧部署）才回退到内嵌表单。
+ *
  * 参数保留是为了不动调用点（会话失效、绑定后重登等都调它）。
  */
 function gotoStep() {
   clearInterval(periodTimer);
-  $('step4').style.display = 'block';
   $('gateErr').classList.remove('on');
+
+  if ((S.meta && S.meta.loginMode) === 'oidc') {
+    $('step4').style.display = 'none';
+    $('stepOidc').style.display = 'block';
+    /* 回跳带上当前路径，登录完回到原处（分享页之外基本就是 /） */
+    const next = location.pathname + location.search;
+    $('oidcLoginBtn').href = '/auth/login?next=' + encodeURIComponent(next);
+    /* 不自动聚焦：这是个链接，不需要键盘输入；自动聚焦会在页面一打开
+       就亮出焦点环，看着像"这个按钮被选中了" */
+    return;
+  }
+
+  $('stepOidc').style.display = 'none';
+  $('step4').style.display = 'block';
   $('emailSendBtn').style.display = '';
   $('emailCodeWrap').style.display = 'none';
   $('brandPwdEntry').style.display = '';

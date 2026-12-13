@@ -28,6 +28,8 @@ process.env.TOTP_SECRET = '';
 process.env.TOTP_DISABLED = '0';
 process.env.MAX_ATTEMPTS = '100';
 process.env.SHARE_MAX_ATTEMPTS = '100';
+/* 注册默认已关；这个用例要建接收方账号，显式打开 */
+process.env.REGISTRATION = 'open';
 process.env.QUOTA_GB = '1';
 process.env.BRAND = 'sunlight';
 /* 平台存储配置：只有非空才会让 active() 认为是"已配置" */

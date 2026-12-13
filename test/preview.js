@@ -23,6 +23,8 @@ process.env.TOTP_SECRET = '';
 process.env.TOTP_DISABLED = '0';
 process.env.MAX_ATTEMPTS = '100';
 process.env.SHARE_MAX_ATTEMPTS = '100';
+/* 注册默认已关；这个用例要建第二个账号，显式打开 */
+process.env.REGISTRATION = 'open';
 process.env.QUOTA_GB = '0';
 process.env.BRAND = 'sunlight';
 process.env.OSS_REGION = 'oss-cn-hangzhou';

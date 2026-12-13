@@ -19,6 +19,8 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'sunlight-err-'));
 Object.assign(process.env, {
   DRIVE_DATA_DIR: TMP, SITE_PASSWORD: 'err-pass-123', ADMIN_USERNAME: 'boss',
   TOTP_SECRET: '', TOTP_DISABLED: '1',
+  /* 注册默认已关；这个用例要自己建第二个账号，所以显式打开 */
+  REGISTRATION: 'open',
   BRAND: 'sunlight', OSS_REGION: 'oss-cn-hangzhou',
   OSS_KEY_ID: 'FAKEKEYID0001', OSS_KEY_SECRET: 'k'.repeat(24) + '1',
   OSS_BUCKET: 'fake-bucket', OSS_UPLOAD_PREFIX: 'drive'

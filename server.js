@@ -38,6 +38,7 @@ const scope = require('./lib/scope');
 const qrcode = require('./lib/qrcode');
 const preview = require('./lib/preview');
 const { verifyExternalToken, verifyStepupToken } = require('./lib/external-auth');
+const oidc = require('./lib/oidc');
 const { trackRequest } = require('./lib/reqguard');
 
 const app = express();
@@ -461,6 +462,11 @@ app.get('/api/site', (req, res) => {
        动态取值：管理员在页面上配好 OSS 后不用重启就能上传。 */
     uploadReady: ossconfig.ready(),
     registrationOpen: CFG.registrationOpen,
+    /* 网页端该怎么登录：
+         oidc   = 只有一个「使用品牌账号登录」按钮，跳中台授权
+         legacy = 旧的内嵌表单（品牌密码/邮箱验证码经本服务转发）
+       oidc 一旦启用就不再收集品牌密码，见 /auth/login 的注释。 */
+    loginMode: oidcReady() ? 'oidc' : 'legacy',
     usernameMin: users.USERNAME_MIN,
     usernameMax: users.USERNAME_MAX,
     passwordMin: users.PASSWORD_MIN,
@@ -678,6 +684,127 @@ app.get('/api/session', wrap(async (req, res) => {
      把整站的请求方式都改一遍。票本来就是发给他本人的，不构成新的暴露面。 */
   ok(res, { expire: a.expire, token: a.token, brand: CFG.brand, user: users.pub(a.user) });
 }));
+
+/* ================================================================
+   网页端品牌登录（OIDC 授权码 + PKCE，BFF）
+   ----------------------------------------------------------------
+   网页不再收集品牌密码。流程：
+
+     点「使用品牌账号登录」
+       → GET /auth/login         生成 state/nonce/verifier，302 去中台
+       → 中台登录页（密码只在那边）
+       → GET /auth/callback?code 后端换令牌、验签、建影子账号
+       → 种本站会话 cookie，回到原页面
+
+   浏览器自始至终拿不到品牌 access token，也拿不到密码。
+   verifier 与 nonce 只存后端（pendingOidc），10 分钟未回来即作废。
+   ================================================================ */
+
+const pendingOidc = new Map();   // state -> { verifier, nonce, next, expires }
+const OIDC_PENDING_TTL = 10 * 60 * 1000;
+
+function oidcReady() {
+  return !!(CFG.oidcEnabled && CFG.oidcClientId && CFG.oidcRedirectUri);
+}
+
+function oidcCfg() {
+  return {
+    issuer: CFG.oidcIssuer,
+    clientId: CFG.oidcClientId,
+    redirectUri: CFG.oidcRedirectUri,
+    scope: CFG.oidcScope
+  };
+}
+
+/** 登录后才允许跳回站内路径；//evil.com 这种协议相对地址一律丢弃 */
+function safeNext(next) {
+  const s = typeof next === 'string' ? next : '';
+  if (!s.startsWith('/') || s.startsWith('//')) return '/';
+  return s.slice(0, 500);
+}
+
+function sweepPendingOidc() {
+  const now = Date.now();
+  for (const [k, v] of pendingOidc) if (v.expires <= now) pendingOidc.delete(k);
+}
+
+app.get('/auth/login', (req, res) => {
+  if (!oidcReady()) return fail(res, 503, '网页端品牌登录未配置');
+
+  sweepPendingOidc();
+  const state = oidc.randomToken(16);
+  const nonce = oidc.randomToken(16);
+  const { verifier, challenge } = oidc.pkcePair();
+
+  pendingOidc.set(state, {
+    verifier, nonce,
+    next: safeNext(req.query.next),
+    expires: Date.now() + OIDC_PENDING_TTL
+  });
+
+  res.redirect(302, oidc.authorizeUrl(oidcCfg(), { state, nonce, challenge }));
+});
+
+app.get('/auth/callback', wrap(async (req, res) => {
+  if (!oidcReady()) return fail(res, 503, '网页端品牌登录未配置');
+
+  const { code, state, error, error_description: errDesc } = req.query || {};
+  if (error) {
+    console.warn(`[oidc] 中台返回错误: ${error} ${errDesc || ''} ip=${getIp(req)}`);
+    return fail(res, 401, '品牌账号登录未完成：' + (errDesc || error));
+  }
+
+  const entry = pendingOidc.get(String(state || ''));
+  pendingOidc.delete(String(state || ''));
+  if (!entry || entry.expires <= Date.now()) {
+    return fail(res, 400, '登录请求已过期，请重新登录');
+  }
+  if (!code) return fail(res, 400, '回调里没有授权码');
+
+  let tokens, claims;
+  try {
+    tokens = await oidc.exchangeCode(oidcCfg(), { code, verifier: entry.verifier });
+    claims = await oidc.verifyIdToken(oidcCfg(), tokens.id_token, { nonce: entry.nonce });
+  } catch (e) {
+    console.warn(`[oidc] 换取/校验失败: ${e.code || ''} ${e.message} ip=${getIp(req)}`);
+    return fail(res, 401, '品牌账号校验失败：' + e.message);
+  }
+
+  const username = oidc.usernameFromClaims(claims);
+  const user = await users.upsertExternal({
+    sub: claims.sub,
+    email: typeof claims.email === 'string' ? claims.email : '',
+    username
+  });
+
+  const s = await store.mutate(st => {
+    const u = st.users[user.id];
+    users.touchLogin(st, u);
+    return u;
+  });
+  const sess = auth.issueSession(s);
+
+  console.log(`[oidc] 登录成功 ${s.username} ip=${getIp(req)}`);
+  res.set('Cache-Control', 'no-store');
+  setSessionCookie(req, res, sess.token, CFG.tokenTtl);
+  res.redirect(302, entry.next || '/');
+}));
+
+/* 退出：清本站会话。默认只清本地 —— RP-Initiated Logout 要带
+   post_logout_redirect_uri，而中台要求它必须命中该 client 注册过的地址，
+   没注册就会回 400。所以只有显式配了 OIDC_LOGOUT_REDIRECT_URI 才走中台。 */
+app.get('/auth/logout', (req, res) => {
+  const ck = cookieToken(req);
+  if (ck) auth.logout(ck);
+  setSessionCookie(req, res, '', 0);
+
+  if (!oidcReady() || !CFG.oidcLogoutRedirect) return res.redirect(302, '/');
+
+  const u = new URL(CFG.oidcIssuer.replace(/\/+$/, '') + '/oauth/end_session');
+  u.searchParams.set('client_id', CFG.oidcClientId);
+  u.searchParams.set('post_logout_redirect_uri', CFG.oidcLogoutRedirect);
+  res.redirect(302, u.toString());
+});
 
 /* ================================================================
    账号中心
